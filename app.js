@@ -1,0 +1,500 @@
+/* SeaChart: a free sailing chart for phones. Not for primary navigation. */
+(() => {
+'use strict';
+const VERSION = '1.0.0';
+const $ = (id) => document.getElementById(id);
+const KN = 1.943844;            // m/s -> knots
+const NM = 1852;                // metres per nautical mile
+const TILE_CACHE = 'seachart-tiles-v1';
+const MAX_DL_TILES = 4000;
+
+/* ---------- storage ---------- */
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('sc.' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem('sc.' + k, JSON.stringify(v)); } catch (e) { toast('Could not save: storage full?'); } },
+};
+const settings = Object.assign({ wake: false, mag: false, variation: 12.5, fmt: 'dm',
+  seamarks: true, depth: true, depthOpacity: 0.45, night: false, maxz: 14 }, store.get('settings', {}));
+const saveSettings = () => store.set('settings', settings);
+
+let toastTimer;
+function toast(msg, ms = 2600) {
+  const t = $('toast'); t.textContent = msg; t.hidden = false;
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => (t.hidden = true), ms);
+}
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+/* ---------- geo maths ---------- */
+const rad = (d) => d * Math.PI / 180, deg = (r) => r * 180 / Math.PI;
+function distM(a, b) {
+  const R = 6371008.8, dLat = rad(b[0] - a[0]), dLon = rad(b[1] - a[1]);
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a[0])) * Math.cos(rad(b[0])) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+function bearing(a, b) {
+  const y = Math.sin(rad(b[1] - a[1])) * Math.cos(rad(b[0]));
+  const x = Math.cos(rad(a[0])) * Math.sin(rad(b[0])) - Math.sin(rad(a[0])) * Math.cos(rad(b[0])) * Math.cos(rad(b[1] - a[1]));
+  return (deg(Math.atan2(y, x)) + 360) % 360;
+}
+const norm360 = (d) => ((d % 360) + 360) % 360;
+function fmtBrg(t) {
+  if (t == null || isNaN(t)) return '---';
+  const v = settings.mag ? norm360(t - Number(settings.variation || 0)) : t;
+  return String(Math.round(v) % 360).padStart(3, '0');
+}
+function fmtLat(v) { return fmtCoord(v, 'N', 'S', 2); }
+function fmtLon(v) { return fmtCoord(v, 'E', 'W', 3); }
+function fmtCoord(v, pos, neg, w) {
+  const h = v >= 0 ? pos : neg, a = Math.abs(v);
+  if (settings.fmt === 'dd') return a.toFixed(5) + '° ' + h;
+  let d = Math.floor(a), m = (a - d) * 60;
+  if (m >= 59.9995) { d += 1; m = 0; }
+  return String(d).padStart(w, '0') + '°' + m.toFixed(3).padStart(6, '0') + '′' + h;
+}
+const fmtPos = (ll) => fmtLat(ll[0]) + '  ' + fmtLon(ll[1]);
+
+/* ---------- map ---------- */
+const startView = store.get('view', { c: [-33.85, 151.25], z: 11 }); // Sydney Harbour
+const map = L.map('map', { zoomControl: true, attributionControl: true, tap: true, worldCopyJump: true })
+  .setView(startView.c, startView.z);
+L.control.scale({ imperial: false, position: 'bottomleft' }).addTo(map);
+map.attributionControl.setPrefix('');
+
+const base = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxZoom: 19, attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>' });
+const depth = L.tileLayer.wms('https://wms.gebco.net/mapserv?', {
+  layers: 'gebco_latest', format: 'image/png', transparent: false, version: '1.1.1',
+  maxNativeZoom: 12, maxZoom: 19, opacity: settings.depthOpacity, attribution: 'Depth © GEBCO' });
+const seamarks = L.tileLayer('https://tiles.openseamap.org/seamark/{z}/{x}/{y}.png', {
+  maxNativeZoom: 18, maxZoom: 19, minZoom: 3, attribution: 'Seamarks © <a href="https://openseamap.org">OpenSeaMap</a>' });
+
+base.addTo(map); depth.addTo(map); seamarks.addTo(map);
+if (!settings.depth) map.removeLayer(depth);
+if (!settings.seamarks) map.removeLayer(seamarks);
+map.on('moveend', () => store.set('view', { c: [map.getCenter().lat, map.getCenter().lng], z: map.getZoom() }));
+
+/* ---------- boat ---------- */
+const boatIcon = (cog) => L.divIcon({
+  className: 'boat-icon', iconSize: [36, 36], iconAnchor: [18, 18],
+  html: `<svg width="36" height="36" viewBox="-18 -18 36 36" style="transform:rotate(${cog == null ? 0 : cog}deg)">
+    ${cog == null ? '<circle r="8" fill="#ffb020" stroke="#062a3e" stroke-width="3"/>'
+      : '<path d="M0,-16 L10,12 L0,6 L-10,12 Z" fill="#ffb020" stroke="#062a3e" stroke-width="2.5" stroke-linejoin="round"/>'}
+  </svg>` });
+let boat = null, accCircle = null, headLine = null;
+let fix = null;                  // {ll, acc, sog(kn), cog, t}
+let lastForCog = null, sogSmooth = null, follow = true, watchId = null;
+
+function onFix(p) {
+  const c = p.coords, ll = [c.latitude, c.longitude], t = p.timestamp || Date.now();
+  let sog = (c.speed != null && !isNaN(c.speed)) ? c.speed * KN : null;
+  let cog = (c.heading != null && !isNaN(c.heading) && (c.speed == null || c.speed > 0.25)) ? c.heading : null;
+  // Derive course/speed from movement when the phone doesn't supply them
+  if (lastForCog) {
+    const d = distM(lastForCog.ll, ll), dt = (t - lastForCog.t) / 1000;
+    if (d > Math.max(8, c.accuracy * 0.6) && dt > 0) {
+      if (cog == null) cog = bearing(lastForCog.ll, ll);
+      if (sog == null) sog = d / dt * KN;
+      lastForCog = { ll, t };
+    } else if (dt > 30) {
+      if (sog == null) sog = 0;
+      lastForCog = { ll, t };
+    }
+  } else lastForCog = { ll, t };
+  if (sog != null) sogSmooth = sogSmooth == null ? sog : sogSmooth * 0.6 + sog * 0.4;
+  if (cog == null && fix && fix.cog != null && sogSmooth > 0.5) cog = fix.cog; // hold last course while moving
+  fix = { ll, acc: c.accuracy, sog: sogSmooth, cog: sogSmooth != null && sogSmooth < 0.3 ? null : cog, t };
+
+  if (!boat) {
+    boat = L.marker(ll, { icon: boatIcon(fix.cog), zIndexOffset: 1000, interactive: false }).addTo(map);
+    accCircle = L.circle(ll, { radius: c.accuracy, color: '#ffb020', weight: 1, fillOpacity: 0.08, interactive: false }).addTo(map);
+    if (follow) map.setView(ll, Math.max(map.getZoom(), 14));
+  } else {
+    boat.setLatLng(ll).setIcon(boatIcon(fix.cog));
+    accCircle.setLatLng(ll).setRadius(c.accuracy);
+    if (follow) map.panTo(ll, { animate: true });
+  }
+  // Course line: where you'll be in 10 minutes at current SOG
+  if (fix.cog != null && fix.sog > 0.5) {
+    const ahead = destPoint(ll, fix.cog, fix.sog * NM / 6);
+    if (!headLine) headLine = L.polyline([ll, ahead], { color: '#062a3e', weight: 2, dashArray: '2 6', interactive: false }).addTo(map);
+    else headLine.setLatLngs([ll, ahead]);
+  } else if (headLine) { map.removeLayer(headLine); headLine = null; }
+
+  $('gpsdot').className = 'dot ' + (c.accuracy <= 20 ? 'ok' : c.accuracy <= 100 ? 'weak' : 'bad');
+  $('statustxt').textContent = '±' + Math.round(c.accuracy) + ' m';
+  $('pos').textContent = fmtPos(ll);
+  trackAdd(fix);
+  anchorCheck(fix);
+  updatePanel();
+}
+function destPoint(ll, brg, m) {
+  const R = 6371008.8, d = m / R, b = rad(brg), la = rad(ll[0]), lo = rad(ll[1]);
+  const la2 = Math.asin(Math.sin(la) * Math.cos(d) + Math.cos(la) * Math.sin(d) * Math.cos(b));
+  const lo2 = lo + Math.atan2(Math.sin(b) * Math.sin(d) * Math.cos(la), Math.cos(d) - Math.sin(la) * Math.sin(la2));
+  return [deg(la2), deg(lo2)];
+}
+function onGpsErr(e) {
+  $('gpsdot').className = 'dot bad';
+  $('statustxt').textContent = e.code === 1 ? 'Location blocked' : 'No GPS';
+  if (e.code === 1) toast('Location permission is off. Allow location for this site in your phone settings.', 6000);
+}
+function startGps() {
+  if (!('geolocation' in navigator)) { $('statustxt').textContent = 'No GPS on this device'; return; }
+  if (watchId != null) return;
+  $('statustxt').textContent = 'Finding GPS…';
+  watchId = navigator.geolocation.watchPosition(onFix, onGpsErr, { enableHighAccuracy: true, maximumAge: 1000, timeout: 30000 });
+}
+
+$('btnFollow').onclick = () => {
+  follow = true; $('btnFollow').classList.add('on');
+  if (fix) map.setView(fix.ll, Math.max(map.getZoom(), 13)); else { startGps(); toast('Waiting for GPS fix…'); }
+};
+$('btnFollow').classList.add('on');
+map.on('dragstart', () => { follow = false; $('btnFollow').classList.remove('on'); });
+
+/* ---------- waypoints ---------- */
+let wpts = store.get('wpts', []);
+let activeId = store.get('active', null);
+const wptLayer = L.layerGroup().addTo(map);
+let navLine = null, addMode = false;
+const wptIcon = L.divIcon({ className: 'wpt-icon', iconSize: [28, 28], iconAnchor: [14, 14],
+  html: '<svg width="28" height="28" viewBox="-14 -14 28 28"><circle r="9" fill="none" stroke="#ff3d9a" stroke-width="3"/><circle r="2.5" fill="#ff3d9a"/></svg>' });
+
+function saveWpts() { store.set('wpts', wpts); store.set('active', activeId); }
+function nextName() { let n = wpts.length + 1; while (wpts.some((w) => w.name === 'WP' + n)) n++; return 'WP' + n; }
+function addWpt(ll, name) {
+  const w = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), name: name || nextName(), lat: +ll[0].toFixed(6), lon: +ll[1].toFixed(6) };
+  wpts.push(w); saveWpts(); renderWpts(); return w;
+}
+function renderWpts() {
+  wptLayer.clearLayers();
+  for (const w of wpts) {
+    const m = L.marker([w.lat, w.lon], { icon: wptIcon, draggable: true, autoPan: true })
+      .bindTooltip(esc(w.name), { permanent: true, direction: 'right', offset: [10, 0], className: 'wpt-label' })
+      .bindPopup(() => `<b>${esc(w.name)}</b><br>${esc(fmtPos([w.lat, w.lon]))}<br>
+        <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap">
+        <button data-act="go" data-id="${w.id}">Go to</button><button data-act="ren" data-id="${w.id}">Rename</button>
+        <button data-act="del" data-id="${w.id}" class="danger">Delete</button></div>`);
+    m.on('dragend', () => { const p = m.getLatLng(); w.lat = +p.lat.toFixed(6); w.lon = +p.lng.toFixed(6); saveWpts(); renderWpts(); });
+    m.addTo(wptLayer);
+  }
+  const list = $('wptlist');
+  list.innerHTML = wpts.length ? wpts.map((w) => {
+    const d = fix ? (distM(fix.ll, [w.lat, w.lon]) / NM).toFixed(1) + ' nm · ' + fmtBrg(bearing(fix.ll, [w.lat, w.lon])) + (settings.mag ? '°M' : '°T') : esc(fmtPos([w.lat, w.lon]));
+    return `<li class="${w.id === activeId ? 'active' : ''}"><div class="nm"><b>${esc(w.name)}</b><span>${d}</span></div>
+      <button data-act="go" data-id="${w.id}">${w.id === activeId ? 'Active' : 'Go to'}</button>
+      <button data-act="show" data-id="${w.id}">Show</button>
+      <button data-act="ren" data-id="${w.id}">Rename</button>
+      <button data-act="del" data-id="${w.id}" class="danger" aria-label="Delete">✕</button></li>`;
+  }).join('') : '<li class="empty">No waypoints yet.</li>';
+  updatePanel();
+}
+function wptAction(act, id) {
+  const w = wpts.find((x) => x.id === id); if (!w) return;
+  if (act === 'go') { activeId = id; saveWpts(); map.closePopup(); toast('Navigating to ' + w.name); }
+  if (act === 'show') { follow = false; $('btnFollow').classList.remove('on'); map.setView([w.lat, w.lon], Math.max(map.getZoom(), 14)); closeSheet(); }
+  if (act === 'ren') { const n = prompt('Waypoint name', w.name); if (n && n.trim()) { w.name = n.trim().slice(0, 40); saveWpts(); } }
+  if (act === 'del') { if (!confirm('Delete ' + w.name + '?')) return; wpts = wpts.filter((x) => x.id !== id); if (activeId === id) activeId = null; saveWpts(); map.closePopup(); }
+  renderWpts();
+}
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-act]'); if (b) wptAction(b.dataset.act, b.dataset.id);
+});
+function setAddMode(on) {
+  addMode = on; $('addhint').hidden = !on; $('btnAddWpt').classList.toggle('on', on);
+  map.getContainer().style.cursor = on ? 'crosshair' : '';
+}
+$('btnAddWpt').onclick = () => setAddMode(!addMode);
+$('cancelAdd').onclick = () => setAddMode(false);
+map.on('click', (e) => { if (!addMode) return; const w = addWpt([e.latlng.lat, e.latlng.lng]); setAddMode(false); toast(w.name + ' added. Tap it to navigate.'); });
+$('addHere').onclick = () => { if (!fix) return toast('No GPS fix yet'); const w = addWpt(fix.ll); toast(w.name + ' saved at boat'); };
+$('stopNav').onclick = () => { activeId = null; saveWpts(); renderWpts(); };
+
+function updatePanel() {
+  const f = fix;
+  $('sog').textContent = f && f.sog != null ? f.sog.toFixed(1) : '--';
+  $('cog').textContent = f ? fmtBrg(f.cog) : '---';
+  const unit = settings.mag ? '°M' : '°T';
+  $('cogunit').textContent = unit; $('brgunit').textContent = unit;
+  const w = wpts.find((x) => x.id === activeId);
+  $('panel').classList.toggle('nowpt', !w);
+  $('wptname').textContent = w ? '→ ' + w.name : 'No waypoint';
+  if (w && f) {
+    const to = [w.lat, w.lon], d = distM(f.ll, to) / NM;
+    $('dtw').textContent = d < 10 ? d.toFixed(2) : d.toFixed(1);
+    $('brg').textContent = fmtBrg(bearing(f.ll, to));
+    // VMG toward the waypoint gives a more honest ETA than raw SOG
+    const vmg = f.cog != null && f.sog ? f.sog * Math.cos(rad(f.cog - bearing(f.ll, to))) : 0;
+    if (vmg > 0.3) {
+      const mins = Math.round(d / vmg * 60);
+      $('eta').textContent = mins >= 600 ? Math.round(mins / 60) + 'h' : Math.floor(mins / 60) + ':' + String(mins % 60).padStart(2, '0');
+      const at = new Date(Date.now() + mins * 60000);
+      $('etaunit').textContent = mins >= 600 ? '' : 'h:m · ' + at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    } else { $('eta').textContent = '--'; $('etaunit').textContent = ''; }
+    if (!navLine) navLine = L.polyline([f.ll, to], { color: '#ff3d9a', weight: 3, dashArray: '8 6', interactive: false }).addTo(map);
+    else navLine.setLatLngs([f.ll, to]);
+  } else {
+    $('dtw').textContent = '--'; $('brg').textContent = '---'; $('eta').textContent = '--'; $('etaunit').textContent = '';
+    if (navLine) { map.removeLayer(navLine); navLine = null; }
+  }
+}
+
+/* ---------- GPX ---------- */
+function download(name, text, type = 'application/gpx+xml') {
+  const blob = new Blob([text], { type });
+  const file = typeof File === 'function' ? new File([blob], name, { type }) : null;
+  if (file && navigator.canShare && navigator.canShare({ files: [file] }) && /Android|iPhone|iPad/i.test(navigator.userAgent)) {
+    navigator.share({ files: [file], title: name }).catch(() => {});
+    return;
+  }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+}
+const gpxHead = '<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="SeaChart" xmlns="http://www.topografix.com/GPX/1/1">\n';
+$('exportWpts').onclick = () => {
+  if (!wpts.length) return toast('No waypoints to export');
+  download('seachart-waypoints.gpx', gpxHead + wpts.map((w) => `<wpt lat="${w.lat}" lon="${w.lon}"><name>${esc(w.name)}</name></wpt>`).join('\n') + '\n</gpx>\n');
+};
+$('importGpx').onchange = async (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  try {
+    const doc = new DOMParser().parseFromString(await f.text(), 'application/xml');
+    const pts = [...doc.querySelectorAll('wpt, rtept')];
+    let n = 0;
+    for (const p of pts) {
+      const lat = parseFloat(p.getAttribute('lat')), lon = parseFloat(p.getAttribute('lon'));
+      if (isNaN(lat) || isNaN(lon)) continue;
+      const nm = p.querySelector('name'); addWpt([lat, lon], nm ? nm.textContent.trim().slice(0, 40) : undefined); n++;
+    }
+    toast(n ? `Imported ${n} waypoints` : 'No waypoints found in that file');
+  } catch { toast('Could not read that GPX file'); }
+  e.target.value = '';
+};
+
+/* ---------- track ---------- */
+let track = store.get('track', []);           // [lat, lon, time]
+let recording = store.get('recording', false);
+const trackLine = L.polyline(track.map((p) => [p[0], p[1]]), { color: '#d7191c', weight: 3, opacity: 0.85, interactive: false }).addTo(map);
+function trackAdd(f) {
+  if (!recording || f.acc > 50) return;
+  const last = track[track.length - 1];
+  if (last) {
+    const d = distM([last[0], last[1]], f.ll), dt = f.t - last[2];
+    if (d < 10 && dt < 60000) return;      // every 10 m, or each minute when still
+    if (d < 3) return;
+  }
+  track.push([+f.ll[0].toFixed(6), +f.ll[1].toFixed(6), f.t]);
+  trackLine.addLatLng(f.ll);
+  if (track.length % 5 === 0 || track.length < 5) store.set('track', track);
+  if (!$('sheet').hidden) trackInfo();
+}
+function trackDist() { let d = 0; for (let i = 1; i < track.length; i++) d += distM(track[i - 1], track[i]); return d / NM; }
+function trackInfo() {
+  $('trackinfo').textContent = track.length
+    ? `${track.length} points · ${trackDist().toFixed(1)} nm since ${new Date(track[0][2]).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}`
+    : 'No track recorded yet.';
+  $('trackToggle').textContent = recording ? 'Stop recording' : 'Start recording';
+  $('trackToggle').classList.toggle('on', recording);
+}
+function setRecording(on) {
+  recording = on; store.set('recording', on); store.set('track', track);
+  $('btnTrack').classList.toggle('on', on); trackInfo();
+  if (on) { startGps(); toast('Recording track'); } else toast('Track paused');
+}
+$('btnTrack').onclick = () => setRecording(!recording);
+$('trackToggle').onclick = () => setRecording(!recording);
+$('trackClear').onclick = () => { if (!confirm('Clear the recorded track?')) return; track = []; store.set('track', track); trackLine.setLatLngs([]); trackInfo(); };
+$('trackExport').onclick = () => {
+  if (!track.length) return toast('No track to export');
+  const seg = track.map((p) => `<trkpt lat="${p[0]}" lon="${p[1]}"><time>${new Date(p[2]).toISOString()}</time></trkpt>`).join('\n');
+  const d = new Date(track[0][2]);
+  download(`seachart-track-${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}.gpx`,
+    gpxHead + `<trk><name>SeaChart track</name><trkseg>\n${seg}\n</trkseg></trk>\n</gpx>\n`);
+};
+$('btnTrack').classList.toggle('on', recording);
+window.addEventListener('pagehide', () => store.set('track', track));
+document.addEventListener('visibilitychange', () => { if (document.hidden) store.set('track', track); });
+
+/* ---------- anchor watch ---------- */
+let anchor = store.get('anchor', null);   // {ll, r}
+let anchorCircle = null, anchorMark = null, outCount = 0, alarmOn = false, audioCtx = null, beepTimer = null;
+$('anchorR').value = anchor ? anchor.r : 40;
+$('anchorRLbl').textContent = $('anchorR').value;
+function drawAnchor() {
+  if (anchorCircle) { map.removeLayer(anchorCircle); map.removeLayer(anchorMark); anchorCircle = anchorMark = null; }
+  if (!anchor) { $('anchorInfo').textContent = 'Anchor watch is off.'; return; }
+  anchorCircle = L.circle(anchor.ll, { radius: anchor.r, color: '#ffb020', weight: 2, dashArray: '6 6', fillOpacity: 0.05, interactive: false }).addTo(map);
+  anchorMark = L.marker(anchor.ll, { interactive: false, icon: L.divIcon({ className: '', iconSize: [24, 24], iconAnchor: [12, 12],
+    html: '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#062a3e" stroke-width="2.4" stroke-linecap="round"><circle cx="12" cy="5" r="2.2" fill="#ffb020"/><path d="M12 7v14M5 13a7 7 0 0 0 14 0M8 10h8"/></svg>' }) }).addTo(map);
+  $('anchorInfo').textContent = `Watching: ${anchor.r} m radius around ${fmtPos(anchor.ll)}`;
+}
+function unlockAudio() {
+  try { audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)(); audioCtx.resume(); } catch {}
+}
+function beep() {
+  if (!audioCtx) return;
+  const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+  o.type = 'square'; o.frequency.value = 880; g.gain.value = 0.3;
+  o.connect(g).connect(audioCtx.destination); o.start(); o.stop(audioCtx.currentTime + 0.35);
+}
+function alarm(on, txt) {
+  if (on === alarmOn) { if (on) $('anchorAlarmTxt').textContent = txt; return; }
+  alarmOn = on; $('anchorAlarm').hidden = !on;
+  clearInterval(beepTimer);
+  if (on) {
+    $('anchorAlarmTxt').textContent = txt;
+    beepTimer = setInterval(() => { beep(); if (navigator.vibrate) navigator.vibrate([400, 200, 400]); }, 1200);
+  }
+}
+function anchorCheck(f) {
+  if (!anchor) return;
+  const d = distM(anchor.ll, f.ll);
+  $('anchorInfo').textContent = `Watching: ${anchor.r} m radius. Boat is ${Math.round(d)} m from anchor (GPS ±${Math.round(f.acc)} m).`;
+  if (d > anchor.r) outCount++; else outCount = 0;
+  if (outCount >= 3) alarm(true, `${Math.round(d)} m from anchor (limit ${anchor.r} m)`);
+}
+$('anchorR').oninput = () => { $('anchorRLbl').textContent = $('anchorR').value; if (anchor) { anchor.r = +$('anchorR').value; store.set('anchor', anchor); drawAnchor(); } };
+$('anchorSet').onclick = () => {
+  if (!fix) return toast('Need a GPS fix first');
+  unlockAudio(); beep();
+  anchor = { ll: fix.ll, r: +$('anchorR').value }; outCount = 0; store.set('anchor', anchor); drawAnchor();
+  if (!settings.wake) { settings.wake = true; $('setWake').checked = true; saveSettings(); wake(); }
+  toast('Anchor watch on. Screen will stay awake.');
+};
+$('anchorOff').onclick = () => { anchor = null; store.set('anchor', null); alarm(false); drawAnchor(); };
+$('anchorAck').onclick = () => { alarm(false); outCount = -20; };   // ~20 fixes grace before re-alarming
+
+/* ---------- screen wake ---------- */
+let wakeLock = null;
+async function wake() {
+  if (!settings.wake || !('wakeLock' in navigator) || document.hidden) return;
+  try { wakeLock = await navigator.wakeLock.request('screen'); } catch {}
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) wake(); });
+
+/* ---------- layers & settings UI ---------- */
+$('lySeamarks').checked = settings.seamarks; $('lyDepth').checked = settings.depth;
+$('depthOpacity').value = settings.depthOpacity; $('lyNight').checked = settings.night;
+document.body.classList.toggle('night', settings.night);
+$('lySeamarks').onchange = (e) => { settings.seamarks = e.target.checked; e.target.checked ? seamarks.addTo(map) : map.removeLayer(seamarks); saveSettings(); };
+$('lyDepth').onchange = (e) => { settings.depth = e.target.checked; e.target.checked ? depth.addTo(map) : map.removeLayer(depth); saveSettings(); };
+$('depthOpacity').oninput = (e) => { settings.depthOpacity = +e.target.value; depth.setOpacity(settings.depthOpacity); saveSettings(); };
+$('lyNight').onchange = (e) => { settings.night = e.target.checked; document.body.classList.toggle('night', settings.night); saveSettings(); };
+$('setWake').checked = settings.wake; $('setMag').checked = settings.mag; $('setVar').value = settings.variation; $('setFmt').value = settings.fmt;
+$('setWake').onchange = (e) => { settings.wake = e.target.checked; saveSettings(); if (settings.wake) wake(); else if (wakeLock) { wakeLock.release(); wakeLock = null; } };
+$('setMag').onchange = (e) => { settings.mag = e.target.checked; saveSettings(); updatePanel(); renderWpts(); };
+$('setVar').onchange = (e) => { settings.variation = parseFloat(e.target.value) || 0; saveSettings(); updatePanel(); renderWpts(); };
+$('setFmt').onchange = (e) => { settings.fmt = e.target.value; saveSettings(); if (fix) $('pos').textContent = fmtPos(fix.ll); renderWpts(); };
+$('ver').textContent = VERSION;
+
+/* ---------- sheet ---------- */
+function openSheet(tab) {
+  $('sheet').hidden = false; showTab(tab || store.get('tab', 'wpts'));
+}
+function closeSheet() { $('sheet').hidden = true; }
+function showTab(tab) {
+  store.set('tab', tab);
+  for (const b of $('tabs').children) b.classList.toggle('on', b.dataset.tab === tab);
+  for (const s of document.querySelectorAll('[data-pane]')) s.hidden = s.dataset.pane !== tab;
+  if (tab === 'track') trackInfo();
+  if (tab === 'offline') { estimate(); storageInfo(); }
+  if (tab === 'wpts') renderWpts();
+}
+$('btnMenu').onclick = () => ($('sheet').hidden ? openSheet() : closeSheet());
+$('closeSheet').onclick = closeSheet;
+$('tabs').onclick = (e) => { const b = e.target.closest('button'); if (b) showTab(b.dataset.tab); };
+
+/* ---------- offline tiles ---------- */
+const lon2x = (lon, z) => Math.floor((lon + 180) / 360 * 2 ** z);
+const lat2y = (lat, z) => { const r = rad(Math.max(-85.05, Math.min(85.05, lat))); return Math.floor((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2 * 2 ** z); };
+function tileUrl(layer, x, y, z) {
+  // Use Leaflet's own URL builder so cached keys match what the map requests
+  const had = layer._map; if (!had) layer._map = map;
+  const u = layer.getTileUrl(Object.assign(L.point(x, y), { z }));
+  if (!had) layer._map = null;
+  return u;
+}
+function plan() {
+  const b = map.getBounds(), maxz = +$('maxz').value, minz = Math.max(6, Math.min(maxz, map.getZoom() - 3));
+  const urls = [];
+  for (let z = minz; z <= maxz; z++) {
+    const x0 = lon2x(b.getWest(), z), x1 = lon2x(b.getEast(), z), y0 = lat2y(b.getNorth(), z), y1 = lat2y(b.getSouth(), z);
+    for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) {
+      const xx = ((x % 2 ** z) + 2 ** z) % 2 ** z;
+      urls.push(tileUrl(base, xx, y, z));
+      if (settings.seamarks) urls.push(tileUrl(seamarks, xx, y, z));
+      if (settings.depth && z <= 12) urls.push(tileUrl(depth, xx, y, z));
+    }
+    if (urls.length > MAX_DL_TILES * 3) break;
+  }
+  return { urls, minz, maxz };
+}
+function estimate() {
+  $('maxzLbl').textContent = $('maxz').value;
+  const p = plan();
+  $('tileEstimate').textContent = p.urls.length > MAX_DL_TILES
+    ? `${p.urls.length.toLocaleString()}+ map pieces. That's too many: zoom in on a smaller area or lower the zoom level (limit ${MAX_DL_TILES.toLocaleString()}).`
+    : `${p.urls.length.toLocaleString()} map pieces (zoom ${p.minz}–${p.maxz}), roughly ${Math.max(1, Math.round(p.urls.length * 0.02))} MB.`;
+  $('dlArea').disabled = p.urls.length > MAX_DL_TILES;
+}
+$('maxz').value = settings.maxz;
+$('maxz').oninput = () => { settings.maxz = +$('maxz').value; saveSettings(); estimate(); };
+map.on('moveend', () => { if (!$('sheet').hidden && !$('sheet').querySelector('[data-pane=offline]').hidden) estimate(); });
+
+async function fetchTile(url) {
+  try { const r = await fetch(url, { mode: 'cors', credentials: 'omit' }); if (r.ok) return r; } catch {}
+  return fetch(url, { mode: 'no-cors', credentials: 'omit' });
+}
+let dlCancel = false;
+$('dlArea').onclick = async () => {
+  if (!('caches' in window)) return toast('This browser cannot save charts offline');
+  const { urls } = plan(); if (urls.length > MAX_DL_TILES) return;
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+  const cache = await caches.open(TILE_CACHE);
+  dlCancel = false; $('dlCancel').hidden = false; $('dlArea').disabled = true;
+  const prog = $('dlProg'); prog.hidden = false; prog.max = urls.length; prog.value = 0;
+  let done = 0, failed = 0, i = 0;
+  const worker = async () => {
+    while (i < urls.length && !dlCancel) {
+      const u = urls[i++];
+      try {
+        if (!(await cache.match(u, { ignoreVary: true }))) {
+          const r = await fetchTile(u);
+          if (r.ok || r.type === 'opaque') await cache.put(u, r); else failed++;
+        }
+      } catch { failed++; }
+      prog.value = ++done;
+      $('dlMsg').textContent = `Saving ${done.toLocaleString()} of ${urls.length.toLocaleString()}…`;
+    }
+  };
+  await Promise.all(Array.from({ length: 4 }, worker));
+  $('dlCancel').hidden = true; $('dlArea').disabled = false; prog.hidden = true;
+  $('dlMsg').textContent = dlCancel ? `Stopped after ${done.toLocaleString()} pieces.` :
+    `Saved ${(done - failed).toLocaleString()} map pieces for offline use${failed ? ` (${failed} failed, try again with signal)` : ''}.`;
+  storageInfo();
+};
+$('dlCancel').onclick = () => { dlCancel = true; };
+$('clearCache').onclick = async () => {
+  if (!confirm('Delete all saved offline charts?')) return;
+  await caches.delete(TILE_CACHE); $('dlMsg').textContent = 'Saved charts deleted.'; storageInfo();
+};
+async function storageInfo() {
+  let txt = '';
+  try {
+    const c = await caches.open(TILE_CACHE); const n = (await c.keys()).length; txt = `${n.toLocaleString()} map pieces saved on this phone.`;
+    if (navigator.storage && navigator.storage.estimate) { const e = await navigator.storage.estimate(); txt += ` Using ${(e.usage / 1e6).toFixed(0)} MB.`; }
+  } catch {}
+  $('storage').textContent = txt;
+}
+
+/* ---------- disclaimer & start ---------- */
+function showDisclaimer() { $('disclaimer').hidden = false; }
+$('showDisclaimer').onclick = () => { closeSheet(); showDisclaimer(); };
+$('acceptDisclaimer').onclick = () => {
+  $('disclaimer').hidden = true; store.set('ack', VERSION); unlockAudio(); startGps(); wake();
+};
+if (store.get('ack') !== VERSION) showDisclaimer(); else { startGps(); wake(); }
+
+renderWpts(); drawAnchor(); updatePanel();
+if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
+})();

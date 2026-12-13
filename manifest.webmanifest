@@ -1,0 +1,15 @@
+{
+  "name": "SeaChart",
+  "short_name": "SeaChart",
+  "description": "Free sailing chart with GPS, waypoints, track log and offline maps. Not for primary navigation.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#062a3e",
+  "theme_color": "#062a3e",
+  "icons": [
+    {"src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+    {"src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"}
+  ]
+}

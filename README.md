@@ -1,0 +1,29 @@
+# SeaChart
+
+A free sailing chart for your phone, built for Australian waters. Open it in the phone's browser and add it to the home screen to use it like an app.
+
+**Not for primary navigation.** SeaChart uses free community and global data. It is not an official nautical chart. Always carry official AHO charts and keep a proper lookout.
+
+## What it does
+
+- Chart: OpenStreetMap base map, OpenSeaMap seamarks (buoys, beacons, lights), GEBCO depth shading.
+- GPS: boat position, speed over ground (knots), course over ground (°T or °M with your variation), 10‑minute course line.
+- Waypoints: tap to drop, drag to move, "Go to" for distance, bearing and ETA (from VMG). GPX import and export.
+- Track log: records your track, shows distance, exports GPX.
+- Anchor watch: swing circle with sound and vibration alarm.
+- Offline: saves the chart for the area on screen (up to 4,000 tiles at a time) and keeps tiles you've viewed.
+- Night mode, keep‑screen‑awake, position in degrees and decimal minutes.
+
+## Limits
+
+- Phones stop web pages when the screen locks, so keep the screen on (Settings → Keep screen awake) for track recording and anchor watch.
+- GEBCO depth is a coarse global grid (about 450 m). It does not show reefs, rocks or shoals.
+- The OpenStreetMap tile servers are run by volunteers and ask apps not to bulk download. Saving areas is capped to stay light. For heavy offline use, switch the base map to a paid tile provider or self‑hosted tiles.
+
+## Data credits
+
+© OpenStreetMap contributors (ODbL). Seamarks © OpenSeaMap contributors. GEBCO Compilation Group, GEBCO Grid. Leaflet (BSD‑2).
+
+## Running it
+
+It is a static site with no build step. Serve the folder over HTTPS (GitHub Pages works). Location only works on HTTPS or localhost.

@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#062a3e">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="SeaChart">
+<title>SeaChart</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="stylesheet" href="vendor/leaflet.css">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div id="map"></div>
+
+<div id="topbar">
+  <div id="pos">No GPS fix yet</div>
+  <div id="status"><span id="gpsdot" class="dot"></span><span id="statustxt">GPS off</span></div>
+</div>
+
+<div id="tools">
+  <button id="btnFollow" class="tool" title="Centre on boat" aria-label="Centre on boat">
+    <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg>
+  </button>
+  <button id="btnAddWpt" class="tool" title="Add waypoint" aria-label="Add waypoint">
+    <svg viewBox="0 0 24 24"><path d="M12 22s7-7.5 7-13a7 7 0 0 0-14 0c0 5.5 7 13 7 13z"/><path d="M12 6v6M9 9h6"/></svg>
+  </button>
+  <button id="btnTrack" class="tool" title="Track recording" aria-label="Track recording">
+    <svg viewBox="0 0 24 24"><path d="M4 19c3-1 3-6 7-7s4-6 9-7"/><circle cx="4" cy="19" r="1.6"/><circle cx="20" cy="5" r="1.6"/></svg>
+  </button>
+  <button id="btnMenu" class="tool" title="Menu" aria-label="Menu">
+    <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+  </button>
+</div>
+
+<div id="addhint" hidden>Tap the chart to drop a waypoint <button id="cancelAdd">Cancel</button></div>
+
+<div id="panel">
+  <div class="cell"><label>SOG</label><b id="sog">--</b><small>kn</small></div>
+  <div class="cell"><label>COG</label><b id="cog">---</b><small id="cogunit">°T</small></div>
+  <div class="cell wpt"><label id="wptname">No waypoint</label><b id="dtw">--</b><small>nm</small></div>
+  <div class="cell wpt"><label>BRG</label><b id="brg">---</b><small id="brgunit">°T</small></div>
+  <div class="cell wpt"><label>ETA</label><b id="eta">--</b><small id="etaunit"></small></div>
+</div>
+
+<!-- Bottom sheet -->
+<div id="sheet" hidden>
+  <div class="sheethead">
+    <nav id="tabs">
+      <button data-tab="wpts" class="on">Waypoints</button>
+      <button data-tab="track">Track</button>
+      <button data-tab="layers">Chart</button>
+      <button data-tab="offline">Offline</button>
+      <button data-tab="anchor">Anchor</button>
+      <button data-tab="settings">Settings</button>
+    </nav>
+    <button id="closeSheet" aria-label="Close">✕</button>
+  </div>
+  <div class="sheetbody">
+    <section data-pane="wpts">
+      <p class="muted">Tap the pin button, then tap the chart to drop a waypoint. Tap “Go to” to navigate to one.</p>
+      <ul id="wptlist" class="list"></ul>
+      <div class="row">
+        <button id="addHere">Waypoint at boat</button>
+        <button id="stopNav">Stop navigating</button>
+      </div>
+      <div class="row">
+        <button id="exportWpts">Export GPX</button>
+        <label class="filebtn">Import GPX<input type="file" id="importGpx" accept=".gpx,application/gpx+xml,text/xml"></label>
+      </div>
+    </section>
+
+    <section data-pane="track" hidden>
+      <p id="trackinfo" class="muted"></p>
+      <div class="row">
+        <button id="trackToggle">Start recording</button>
+        <button id="trackExport">Export GPX</button>
+        <button id="trackClear" class="danger">Clear track</button>
+      </div>
+      <p class="muted small">The track keeps recording while this page is open and the screen is on. Turn on “Keep screen awake” in Settings for long passages.</p>
+    </section>
+
+    <section data-pane="layers" hidden>
+      <label class="check"><input type="checkbox" id="lySeamarks" checked> Seamarks (buoys, beacons, lights) from OpenSeaMap</label>
+      <label class="check"><input type="checkbox" id="lyDepth" checked> Depth shading from GEBCO</label>
+      <label class="slider">Depth shading strength <input type="range" id="depthOpacity" min="0.1" max="1" step="0.05" value="0.45"></label>
+      <label class="check"><input type="checkbox" id="lyNight"> Night mode (dim red chart)</label>
+      <p class="muted small">Base map © OpenStreetMap contributors. Seamarks © OpenSeaMap contributors. Depth: GEBCO Compilation Group, GEBCO Grid (doi:10.5285/a29c5465-b138-234d-e053-6c86abc040b9). GEBCO depth is a coarse global model (about 450 m cells) and does not show shoals, reefs or rocks reliably.</p>
+    </section>
+
+    <section data-pane="offline" hidden>
+      <p class="muted">Saves the chart for the area on screen so it works without mobile signal. Zoom to the area you'll sail, then save. Pages you've already viewed are kept too.</p>
+      <label class="slider">Save down to zoom level <span id="maxzLbl"></span>
+        <input type="range" id="maxz" min="10" max="16" step="1" value="14"></label>
+      <p id="tileEstimate" class="muted small"></p>
+      <div class="row">
+        <button id="dlArea">Save this area</button>
+        <button id="dlCancel" hidden>Stop</button>
+        <button id="clearCache" class="danger">Delete saved charts</button>
+      </div>
+      <progress id="dlProg" value="0" max="1" hidden></progress>
+      <p id="dlMsg" class="muted small"></p>
+      <p id="storage" class="muted small"></p>
+    </section>
+
+    <section data-pane="anchor" hidden>
+      <p class="muted">Drops an anchor mark at the boat and alarms (sound and vibration) if the boat moves outside the swing radius. Keep the screen on and this page open.</p>
+      <label class="slider">Swing radius <span id="anchorRLbl"></span> m
+        <input type="range" id="anchorR" min="15" max="200" step="5" value="40"></label>
+      <div class="row">
+        <button id="anchorSet">Set anchor here</button>
+        <button id="anchorOff" class="danger">Turn off</button>
+      </div>
+      <p id="anchorInfo" class="muted"></p>
+    </section>
+
+    <section data-pane="settings" hidden>
+      <label class="check"><input type="checkbox" id="setWake"> Keep screen awake</label>
+      <label class="check"><input type="checkbox" id="setMag"> Show bearings in °M (magnetic)</label>
+      <label class="num">Magnetic variation (east +, west −) <input type="number" id="setVar" step="0.1" value="12.5" inputmode="decimal"> °</label>
+      <p class="muted small">Variation around Australia ranges from about +1° (Perth) to +13° (Sydney/Hobart). Check your local chart.</p>
+      <label class="num">Position format
+        <select id="setFmt"><option value="dm">Deg & decimal min</option><option value="dd">Decimal degrees</option></select></label>
+      <div class="row"><button id="showDisclaimer">Safety notice</button></div>
+      <p class="muted small">SeaChart v<span id="ver"></span>. Your waypoints and tracks are stored on this phone only.</p>
+    </section>
+  </div>
+</div>
+
+<div id="anchorAlarm" hidden>
+  <b>ANCHOR DRAG</b>
+  <span id="anchorAlarmTxt"></span>
+  <button id="anchorAck">Silence</button>
+</div>
+
+<div id="disclaimer" hidden>
+  <div class="card">
+    <h1>Not for primary navigation</h1>
+    <p>SeaChart is a sailing aid built from free community and global data. It is <b>not</b> an official nautical chart and does not replace one.</p>
+    <ul>
+      <li>Seamarks and coastlines may be missing, misplaced or out of date.</li>
+      <li>Depth shading is a coarse global model. It does not show reefs, rocks or shoals.</li>
+      <li>Phone GPS can be wrong, slow or lost, and batteries run flat.</li>
+    </ul>
+    <p>Always carry official AHO charts (paper or ENC), keep a proper lookout, and follow local Notices to Mariners.</p>
+    <button id="acceptDisclaimer">I understand</button>
+  </div>
+</div>
+
+<div id="toast" hidden></div>
+
+<script src="vendor/leaflet.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
