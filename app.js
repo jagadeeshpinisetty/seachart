@@ -1,7 +1,7 @@
 /* SeaChart: a free sailing chart for phones. Not for primary navigation. */
 (() => {
 'use strict';
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 const $ = (id) => document.getElementById(id);
 const KN = 1.943844;            // m/s -> knots
 const NM = 1852;                // metres per nautical mile
@@ -125,6 +125,7 @@ function onFix(p) {
   $('pos').textContent = fmtPos(ll);
   trackAdd(fix);
   anchorCheck(fix);
+  famSend(fix);
   updatePanel();
 }
 function destPoint(ll, brg, m) {
@@ -483,6 +484,7 @@ function showTab(tab) {
   if (tab === 'track') { trackInfo(); renderTracks(); }
   if (tab === 'offline') { estimate(); storageInfo(); }
   if (tab === 'wpts') renderWpts();
+  if (tab === 'family') { famFields(); famRender(); }
 }
 $('btnMenu').onclick = () => ($('sheet').hidden ? openSheet() : closeSheet());
 $('closeSheet').onclick = closeSheet;
@@ -570,6 +572,161 @@ async function storageInfo() {
   } catch {}
   $('storage').textContent = txt;
 }
+
+/* ---------- share my position & family boats ---------- */
+const FAMILY_DB = '';   // Firebase Realtime Database address, e.g. https://xyz-default-rtdb.asia-southeast1.firebasedatabase.app
+const appUrl = location.origin + location.pathname;
+const fam = Object.assign({ name: '', code: '', share: false, db: '' }, store.get('family', {}));
+const devId = store.get('dev') || (() => { const d = 'd' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8); store.set('dev', d); return d; })();
+const saveFam = () => store.set('family', fam);
+const famDb = () => (fam.db || FAMILY_DB).replace(/\/+$/, '');
+const famBase = () => famDb() && /^[A-Z0-9-]{10,40}$/.test(fam.code) ? `${famDb()}/groups/${fam.code}/m` : '';
+async function shareText(title, text, url) {
+  if (navigator.share) { try { await navigator.share({ title, text, url }); return; } catch (e) { if (e && e.name === 'AbortError') return; } }
+  try { await navigator.clipboard.writeText(text + '\n' + url); toast('Copied. Paste it into a message.'); }
+  catch { prompt('Copy this and send it:', text + ' ' + url); }
+}
+$('sharePos').onclick = () => {
+  if (!fix) return toast('No GPS fix yet');
+  const [la, lo] = fix.ll, nm = fam.name || 'My boat';
+  const t = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const extra = fix.sog != null ? `, ${fix.sog.toFixed(1)} kn${fix.cog != null ? ' heading ' + fmtBrg(fix.cog) + (settings.mag ? '°M' : '°T') : ''}` : '';
+  const text = `${nm} at ${t}: ${fmtPos(fix.ll)}${extra}. Map: https://www.google.com/maps?q=${la.toFixed(5)},${lo.toFixed(5)}`;
+  shareText('My position', text, `${appUrl}?mark=${la.toFixed(5)},${lo.toFixed(5)}&n=${encodeURIComponent(nm)}&t=${Date.now()}`);
+};
+
+// A shared position opened as a link: show it on the chart
+let markLayer = null;
+function showMark(la, lo, nm, t) {
+  if (markLayer) map.removeLayer(markLayer);
+  const when = t ? new Date(t).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' }) : '';
+  markLayer = L.marker([la, lo], { icon: famIcon(null, false) })
+    .bindTooltip(esc(nm), { permanent: true, direction: 'right', offset: [12, 0], className: 'fam-label' })
+    .bindPopup(`<b>${esc(nm)}</b>${when ? '<br>Sent ' + esc(when) : ''}<br>${esc(fmtPos([la, lo]))}
+      <div style="margin-top:8px"><button data-mact="save">Save as waypoint</button></div>`).addTo(map);
+  markLayer._info = { la, lo, nm };
+  follow = false; $('btnFollow').classList.remove('on'); map.setView([la, lo], Math.max(map.getZoom(), 13));
+}
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-mact]'); if (!b || !markLayer) return;
+  const i = markLayer._info; addWpt([i.la, i.lo], i.nm.slice(0, 40)); map.closePopup(); toast('Saved as waypoint');
+});
+
+function famIcon(cog, stale) {
+  const col = stale ? '#6b7b84' : '#1f78b4';
+  return L.divIcon({ className: 'fam-icon', iconSize: [30, 30], iconAnchor: [15, 15],
+    html: `<svg width="30" height="30" viewBox="-15 -15 30 30" style="transform:rotate(${cog == null ? 0 : cog}deg)">${cog == null
+      ? `<circle r="7" fill="${col}" stroke="#fff" stroke-width="2.5"/>`
+      : `<path d="M0,-13 L8,10 L0,5 L-8,10 Z" fill="${col}" stroke="#fff" stroke-width="2" stroke-linejoin="round"/>`}</svg>` });
+}
+const ago = (t) => { const m = Math.round((Date.now() - t) / 60000); return m < 1 ? 'now' : m < 60 ? m + ' min ago' : m < 1440 ? Math.floor(m / 60) + ' h ' + (m % 60) + ' min ago' : 'over a day ago'; };
+let members = {}, famMarkers = new Map(), famSrc = null, famPoll = null, lastSent = null, famStatus = '';
+function famRender() {
+  const now = Date.now();
+  for (const [id, mk] of famMarkers) if (!members[id] || id === devId) { map.removeLayer(mk); famMarkers.delete(id); }
+  const rows = [];
+  for (const [id, m] of Object.entries(members)) {
+    if (id === devId || !m || typeof m.la !== 'number' || typeof m.lo !== 'number' || typeof m.t !== 'number') continue;
+    if (now - m.t > 24 * 3600e3) continue;
+    const stale = now - m.t > 120e3, nm = String(m.n || 'Boat').slice(0, 20);
+    const label = esc(nm) + (stale ? ' · ' + ago(m.t) : '');
+    const cog = typeof m.c === 'number' && m.s > 0.5 && !stale ? m.c : null;
+    let mk = famMarkers.get(id);
+    if (!mk) { mk = L.marker([m.la, m.lo], { zIndexOffset: 500 }).bindTooltip('', { permanent: true, direction: 'right', offset: [12, 0], className: 'fam-label' }).addTo(map); famMarkers.set(id, mk); }
+    mk.setLatLng([m.la, m.lo]).setIcon(famIcon(cog, stale)).setTooltipContent(label);
+    const el = mk.getTooltip().getElement(); if (el) el.classList.toggle('stale', stale);
+    const rel = fix ? ` · ${(distM(fix.ll, [m.la, m.lo]) / NM).toFixed(1)} nm ${fmtBrg(bearing(fix.ll, [m.la, m.lo]))}${settings.mag ? '°M' : '°T'}` : '';
+    rows.push({ t: m.t, html: `<li><div class="nm"><b>${esc(nm)}</b><span>${typeof m.s === 'number' ? m.s.toFixed(1) + ' kn · ' : ''}${ago(m.t)}${rel}</span></div>
+      <button data-fact="show" data-id="${esc(id)}">Show</button><button data-fact="wpt" data-id="${esc(id)}">Go to</button></li>` });
+  }
+  rows.sort((a, b) => b.t - a.t);
+  $('famList').innerHTML = rows.length ? rows.map((r) => r.html).join('') : (famBase() ? '<li class="empty">No other boats in this family yet.</li>' : '');
+  $('famState').textContent = !famDb() ? 'Family boats need a database address (see Server below).'
+    : !famBase() ? 'Make a family code, or paste the one your family sent you.' : famStatus;
+}
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-fact]'); if (!b) return;
+  const m = members[b.dataset.id]; if (!m) return;
+  if (b.dataset.fact === 'show') { follow = false; $('btnFollow').classList.remove('on'); map.setView([m.la, m.lo], Math.max(map.getZoom(), 13)); closeSheet(); }
+  if (b.dataset.fact === 'wpt') {   // navigate to where they were last seen
+    const w = addWpt([m.la, m.lo], String(m.n || 'Boat').slice(0, 30) + ' ' + new Date(m.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+    activeId = w.id; saveWpts(); renderWpts(); toast('Navigating to ' + w.name);
+  }
+});
+function famConnect() {
+  if (famSrc) { famSrc.close(); famSrc = null; }
+  clearInterval(famPoll); famPoll = null; members = {}; famRender();
+  const base = famBase(); if (!base) return;
+  famStatus = 'Connecting…'; famRender();
+  const load = () => fetch(base + '.json').then((r) => r.ok ? r.json() : Promise.reject(r.status))
+    .then((d) => { members = d || {}; famStatus = 'Connected.'; famRender(); })
+    .catch(() => { famStatus = navigator.onLine === false ? 'No signal. Will reconnect.' : 'Cannot reach the family server.'; famRender(); });
+  if ('EventSource' in window) {
+    famSrc = new EventSource(base + '.json');
+    const apply = (ev, merge) => {
+      try {
+        const { path, data } = JSON.parse(ev.data);
+        if (path === '/') members = merge ? Object.assign(members, data) : (data || {});
+        else { const id = path.split('/')[1]; if (data == null) delete members[id]; else members[id] = merge ? Object.assign(members[id] || {}, data) : data; }
+        famStatus = 'Connected.'; famRender();
+      } catch {}
+    };
+    famSrc.addEventListener('put', (e) => apply(e, false));
+    famSrc.addEventListener('patch', (e) => apply(e, true));
+    famSrc.onerror = () => { famStatus = 'Reconnecting…'; famRender(); };
+  }
+  load();
+  famPoll = setInterval(() => { if (!famSrc || famSrc.readyState !== 1) load(); else famRender(); }, 30000);
+}
+function famSend(f) {
+  const base = famBase(); if (!base || !fam.share || f.acc > 200) return;
+  const now = Date.now();
+  if (lastSent && now - lastSent.t < 20000 && (now - lastSent.t < 5000 || distM(lastSent.ll, f.ll) < 100)) return;
+  lastSent = { t: now, ll: f.ll };
+  const body = { n: fam.name || 'Boat', la: +f.ll[0].toFixed(5), lo: +f.ll[1].toFixed(5), t: { '.sv': 'timestamp' } };
+  if (f.sog != null) body.s = +f.sog.toFixed(1);
+  if (f.cog != null) body.c = Math.round(f.cog);
+  fetch(`${base}/${devId}.json`, { method: 'PUT', body: JSON.stringify(body) }).catch(() => { lastSent = null; });
+}
+function famFields() {
+  $('famName').value = fam.name; $('famCode').value = fam.code; $('famShare').checked = fam.share; $('famDb').value = fam.db;
+}
+const newCode = () => { const a = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789', r = crypto.getRandomValues(new Uint8Array(12));
+  return 'SEA-' + [...r].map((v, i) => a[v % a.length] + (i % 4 === 3 && i < 11 ? '-' : '')).join(''); };
+$('famName').onchange = (e) => { fam.name = e.target.value.trim().slice(0, 20); saveFam(); lastSent = null; };
+$('famCode').onchange = (e) => { fam.code = e.target.value.trim().toUpperCase().replace(/\s+/g, ''); saveFam(); famConnect(); };
+$('famDb').onchange = (e) => { fam.db = e.target.value.trim(); saveFam(); famConnect(); };
+$('famShare').onchange = (e) => {
+  if (e.target.checked && !famBase()) { e.target.checked = false; return toast('Set a family code first'); }
+  fam.share = e.target.checked; saveFam(); lastSent = null;
+  if (fam.share) { if (!fam.name) toast('Tip: add your name so family know which boat is you', 4000); if (fix) famSend(fix); else startGps(); }
+  else if (famBase()) fetch(`${famBase()}/${devId}.json`, { method: 'DELETE' }).catch(() => {});
+};
+$('famNew').onclick = () => {
+  if (fam.code && !confirm('Make a new family code? Family on the old code won\'t see you any more.')) return;
+  fam.code = newCode(); saveFam(); famFields(); famConnect(); toast('New code made. Tap “Invite family” to send it.');
+};
+$('famInvite').onclick = () => {
+  if (!famBase()) return toast('Make a family code first');
+  shareText('Join my boats on SeaChart', `Open this on your phone to see each other's boats on SeaChart. Family code: ${fam.code}`, `${appUrl}?join=${encodeURIComponent(fam.code)}`);
+};
+setInterval(() => { if (Object.keys(members).length) famRender(); }, 30000);   // refresh "last seen" labels
+window.addEventListener('online', famConnect);
+
+// Links: ?join=CODE (family invite) and ?mark=lat,lon&n=name&t=time (shared position)
+{
+  const q = new URLSearchParams(location.search);
+  if (q.get('join')) {
+    const c = q.get('join').trim().toUpperCase();
+    if (/^[A-Z0-9-]{10,40}$/.test(c)) { fam.code = c; saveFam(); setTimeout(() => { openSheet('family'); toast('Family code added. Add your name and turn on sharing.', 5000); }, 600); }
+  }
+  const mk = (q.get('mark') || '').split(',').map(Number);
+  if (mk.length === 2 && mk.every((v) => isFinite(v)) && Math.abs(mk[0]) <= 90 && Math.abs(mk[1]) <= 180) {
+    follow = false; setTimeout(() => showMark(mk[0], mk[1], (q.get('n') || 'Shared position').slice(0, 30), +q.get('t') || 0), 300);
+  }
+  if (location.search) history.replaceState(null, '', location.pathname);
+}
+famFields(); famConnect();
 
 /* ---------- disclaimer & start ---------- */
 function showDisclaimer() { $('disclaimer').hidden = false; }

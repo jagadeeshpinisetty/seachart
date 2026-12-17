@@ -105,3 +105,9 @@ progress{width:100%;height:12px;accent-color:var(--accent)}
 .leaflet-top.leaflet-left{top:calc(var(--sat) + 56px)}
 .sub{margin:4px 0 0;font-size:15px;color:var(--ink)}
 .list li.shown{outline:2px solid #3fa7d6}
+.fam-icon svg{overflow:visible}
+.fam-label{background:#1f78b4!important;color:#fff!important;border:0!important;font-weight:700;padding:1px 6px!important;box-shadow:none!important}
+.fam-label.stale{background:#6b7b84!important}
+.fam-label::before{display:none}
+details summary{cursor:pointer;min-height:32px}
+details .num{margin-top:6px}

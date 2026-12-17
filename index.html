@@ -57,6 +57,7 @@
       <button data-tab="layers">Chart</button>
       <button data-tab="offline">Offline</button>
       <button data-tab="anchor">Anchor</button>
+      <button data-tab="family">Family</button>
       <button data-tab="settings">Settings</button>
     </nav>
     <button id="closeSheet" aria-label="Close">✕</button>
@@ -124,6 +125,25 @@
         <button id="anchorOff" class="danger">Turn off</button>
       </div>
       <p id="anchorInfo" class="muted"></p>
+    </section>
+
+    <section data-pane="family" hidden>
+      <div class="row"><button id="sharePos">Send my position</button></div>
+      <p class="muted small">Sends your position as a message (with a map link) using any app on your phone.</p>
+      <h3 class="sub">Family boats</h3>
+      <p id="famState" class="muted"></p>
+      <label class="num">Your name on the chart <input id="famName" maxlength="20" autocomplete="nickname" placeholder="e.g. Dad"></label>
+      <label class="num">Family code <input id="famCode" maxlength="40" autocapitalize="characters" spellcheck="false" placeholder="Make one or paste one"></label>
+      <div class="row">
+        <button id="famNew">New family code</button>
+        <button id="famInvite">Invite family</button>
+      </div>
+      <label class="check"><input type="checkbox" id="famShare"> Share my live position with this family</label>
+      <ul id="famList" class="list"></ul>
+      <p class="muted small">Positions are sent every 20 seconds while the app is open and you have signal. Anyone with the family code can see them, so only give it to family. Boats not heard from for over 2 minutes show when they were last seen.</p>
+      <details class="small muted"><summary>Server</summary>
+        <label class="num">Database address <input id="famDb" spellcheck="false" placeholder="https://….firebasedatabase.app"></label>
+      </details>
     </section>
 
     <section data-pane="settings" hidden>

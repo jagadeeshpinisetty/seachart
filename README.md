@@ -31,3 +31,26 @@ It is a static site with no build step. Serve the folder over HTTPS (GitHub Page
 ## Tracks
 
 The track you're recording is kept on the phone through app restarts. "Save track" files it in the saved list (stored in the browser's IndexedDB) and starts a fresh one. A track left over from a trip more than 6 hours ago is filed automatically when you start recording again. Every saved track can be shown on the chart, renamed, deleted or exported as GPX.
+
+## Family boats and sharing
+
+- **Send my position** shares your position, speed and course as a message with a Google Maps link and a SeaChart link that drops a marker.
+- **Family boats** shows the live positions of everyone using the same family code. It uses a Firebase Realtime Database (free Spark plan) through its REST API. Set `FAMILY_DB` in `app.js` or paste the address under Family → Server. Database rules:
+
+```json
+{
+  "rules": {
+    "groups": {
+      "$g": {
+        ".read": "$g.length >= 12",
+        "m": {
+          "$d": {
+            ".write": "$g.length >= 12",
+            ".validate": "newData.hasChildren(['la','lo','t']) && newData.child('la').isNumber() && newData.child('lo').isNumber()"
+          }
+        }
+      }
+    }
+  }
+}
+```
