@@ -1,7 +1,7 @@
 /* SeaChart: a free sailing chart for phones. Not for primary navigation. */
 (() => {
 'use strict';
-const VERSION = '1.2.0';
+const VERSION = '1.2.1';
 const $ = (id) => document.getElementById(id);
 const KN = 1.943844;            // m/s -> knots
 const NM = 1852;                // metres per nautical mile
@@ -574,7 +574,7 @@ async function storageInfo() {
 }
 
 /* ---------- share my position & family boats ---------- */
-const FAMILY_DB = '';   // Firebase Realtime Database address, e.g. https://xyz-default-rtdb.asia-southeast1.firebasedatabase.app
+const FAMILY_DB = 'https://seachart-74df9-default-rtdb.asia-southeast1.firebasedatabase.app';   // Firebase Realtime Database address, e.g. https://xyz-default-rtdb.asia-southeast1.firebasedatabase.app
 const appUrl = location.origin + location.pathname;
 const fam = Object.assign({ name: '', code: '', share: false, db: '' }, store.get('family', {}));
 const devId = store.get('dev') || (() => { const d = 'd' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8); store.set('dev', d); return d; })();
