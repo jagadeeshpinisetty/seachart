@@ -1,7 +1,7 @@
 /* SeaChart: a free sailing chart for phones. Not for primary navigation. */
 (() => {
 'use strict';
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 const $ = (id) => document.getElementById(id);
 const KN = 1.943844;            // m/s -> knots
 const NM = 1852;                // metres per nautical mile
@@ -285,32 +285,116 @@ function trackAdd(f) {
   }
   track.push([+f.ll[0].toFixed(6), +f.ll[1].toFixed(6), f.t]);
   trackLine.addLatLng(f.ll);
-  if (track.length % 5 === 0 || track.length < 5) store.set('track', track);
+  store.set('track', track);
   if (!$('sheet').hidden) trackInfo();
 }
 function trackDist() { let d = 0; for (let i = 1; i < track.length; i++) d += distM(track[i - 1], track[i]); return d / NM; }
 function trackInfo() {
   $('trackinfo').textContent = track.length
-    ? `${track.length} points · ${trackDist().toFixed(1)} nm since ${new Date(track[0][2]).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}`
+    ? `${track.length} point${track.length === 1 ? "" : "s"} · ${trackDist().toFixed(1)} nm since ${new Date(track[0][2]).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}`
     : 'No track recorded yet.';
   $('trackToggle').textContent = recording ? 'Stop recording' : 'Start recording';
   $('trackToggle').classList.toggle('on', recording);
 }
-function setRecording(on) {
+async function setRecording(on) {
+  // A track whose last point is over 6 hours old is a previous trip: file it before starting again
+  if (on && track.length > 1 && Date.now() - track[track.length - 1][2] > 6 * 3600e3) {
+    if (await saveCurrentTrack(true)) toast('Previous trip saved to your track list');
+  }
   recording = on; store.set('recording', on); store.set('track', track);
   $('btnTrack').classList.toggle('on', on); trackInfo();
   if (on) { startGps(); toast('Recording track'); } else toast('Track paused');
 }
 $('btnTrack').onclick = () => setRecording(!recording);
 $('trackToggle').onclick = () => setRecording(!recording);
-$('trackClear').onclick = () => { if (!confirm('Clear the recorded track?')) return; track = []; store.set('track', track); trackLine.setLatLngs([]); trackInfo(); };
+$('trackClear').onclick = () => {
+  if (!track.length) return;
+  if (!confirm('Discard the current track without saving it?')) return;
+  track = []; store.set('track', track); trackLine.setLatLngs([]); trackInfo();
+};
+function gpxTrack(points, name) {
+  const seg = points.map((p) => `<trkpt lat="${p[0]}" lon="${p[1]}"><time>${new Date(p[2]).toISOString()}</time></trkpt>`).join('\n');
+  return gpxHead + `<metadata><name>${esc(name)}</name><time>${new Date(points[0][2]).toISOString()}</time></metadata>\n` +
+    `<trk><name>${esc(name)}</name><trkseg>\n${seg}\n</trkseg></trk>\n</gpx>\n`;
+}
+const fileSafe = (n) => n.replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-').slice(0, 60) || 'track';
+const dayName = (t) => new Date(t).toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 $('trackExport').onclick = () => {
   if (!track.length) return toast('No track to export');
-  const seg = track.map((p) => `<trkpt lat="${p[0]}" lon="${p[1]}"><time>${new Date(p[2]).toISOString()}</time></trkpt>`).join('\n');
-  const d = new Date(track[0][2]);
-  download(`seachart-track-${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}.gpx`,
-    gpxHead + `<trk><name>SeaChart track</name><trkseg>\n${seg}\n</trkseg></trk>\n</gpx>\n`);
+  const name = 'Track ' + dayName(track[0][2]);
+  download('seachart-' + fileSafe(name) + '.gpx', gpxTrack(track, name));
 };
+
+/* ---------- saved tracks (IndexedDB, survives restarts) ---------- */
+const db = (() => {
+  let p = null;
+  const open = () => p || (p = new Promise((res, rej) => {
+    const r = indexedDB.open('seachart', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('tracks', { keyPath: 'id' });
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+  }));
+  const run = (mode, fn) => open().then((d) => new Promise((res, rej) => {
+    const tx = d.transaction('tracks', mode), st = tx.objectStore('tracks'), req = fn(st);
+    tx.oncomplete = () => res(req && req.result); tx.onerror = () => rej(tx.error); tx.onabort = () => rej(tx.error);
+  }));
+  return { all: () => run('readonly', (s) => s.getAll()), get: (id) => run('readonly', (s) => s.get(id)),
+    put: (t) => run('readwrite', (s) => s.put(t)), del: (id) => run('readwrite', (s) => s.delete(id)) };
+})();
+const shownTracks = new Map();   // id -> polyline
+function lineDist(pts) { let d = 0; for (let i = 1; i < pts.length; i++) d += distM(pts[i - 1], pts[i]); return d / NM; }
+async function saveCurrentTrack(quiet) {
+  if (track.length < 2) { if (!quiet) toast('Not enough points to save yet'); return false; }
+  const t = { id: 't' + track[0][2].toString(36) + Math.random().toString(36).slice(2, 5),
+    name: 'Track ' + dayName(track[0][2]), start: track[0][2], end: track[track.length - 1][2],
+    dist: +lineDist(track).toFixed(2), points: track.slice() };
+  try { await db.put(t); } catch (e) { toast('Could not save track: ' + (e && e.message || 'storage error'), 5000); return false; }
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+  track = []; store.set('track', track); trackLine.setLatLngs([]);
+  trackInfo(); renderTracks();
+  if (!quiet) toast('Saved “' + t.name + '”');
+  return true;
+}
+$('trackSave').onclick = () => saveCurrentTrack(false);
+const fmtDur = (ms) => { const m = Math.round(ms / 60000); return m < 60 ? m + ' min' : Math.floor(m / 60) + ' h ' + (m % 60) + ' min'; };
+async function renderTracks() {
+  let list = [];
+  try { list = await db.all(); } catch { $('tracklist').innerHTML = '<li class="empty">Saved tracks are not available in this browser.</li>'; return; }
+  list.sort((a, b) => b.start - a.start);
+  $('tracklist').innerHTML = list.length ? list.map((t) => `<li class="${shownTracks.has(t.id) ? 'shown' : ''}">
+      <div class="nm"><b>${esc(t.name)}</b><span>${t.dist.toFixed(1)} nm · ${fmtDur(t.end - t.start)} · ${t.points.length} pts</span></div>
+      <button data-tact="show" data-id="${esc(t.id)}">${shownTracks.has(t.id) ? 'Hide' : 'Show'}</button>
+      <button data-tact="gpx" data-id="${esc(t.id)}">GPX</button>
+      <button data-tact="ren" data-id="${esc(t.id)}">Rename</button>
+      <button data-tact="del" data-id="${esc(t.id)}" class="danger" aria-label="Delete">✕</button></li>`).join('')
+    : '<li class="empty">No saved tracks yet.</li>';
+  try {
+    if (navigator.storage && navigator.storage.estimate) {
+      const e = await navigator.storage.estimate();
+      $('trackStore').textContent = `${list.length} saved. Phone storage used by SeaChart: ${(e.usage / 1e6).toFixed(0)} MB.`;
+    }
+  } catch {}
+}
+document.addEventListener('click', async (e) => {
+  const b = e.target.closest('button[data-tact]'); if (!b) return;
+  const id = b.dataset.id, t = await db.get(id).catch(() => null); if (!t) return;
+  const act = b.dataset.tact;
+  if (act === 'show') {
+    if (shownTracks.has(id)) { map.removeLayer(shownTracks.get(id)); shownTracks.delete(id); }
+    else {
+      const l = L.polyline(t.points.map((p) => [p[0], p[1]]), { color: '#1f78b4', weight: 3, opacity: 0.9 })
+        .bindTooltip(esc(t.name), { sticky: true }).addTo(map);
+      shownTracks.set(id, l); follow = false; $('btnFollow').classList.remove('on');
+      map.fitBounds(l.getBounds(), { padding: [40, 40] }); closeSheet();
+    }
+  }
+  if (act === 'gpx') download('seachart-' + fileSafe(t.name) + '.gpx', gpxTrack(t.points, t.name));
+  if (act === 'ren') { const n = prompt('Track name', t.name); if (n && n.trim()) { t.name = n.trim().slice(0, 60); await db.put(t); } }
+  if (act === 'del') {
+    if (!confirm('Delete “' + t.name + '”? This cannot be undone.')) return;
+    await db.del(id); if (shownTracks.has(id)) { map.removeLayer(shownTracks.get(id)); shownTracks.delete(id); }
+  }
+  renderTracks();
+});
 $('btnTrack').classList.toggle('on', recording);
 window.addEventListener('pagehide', () => store.set('track', track));
 document.addEventListener('visibilitychange', () => { if (document.hidden) store.set('track', track); });
@@ -396,7 +480,7 @@ function showTab(tab) {
   store.set('tab', tab);
   for (const b of $('tabs').children) b.classList.toggle('on', b.dataset.tab === tab);
   for (const s of document.querySelectorAll('[data-pane]')) s.hidden = s.dataset.pane !== tab;
-  if (tab === 'track') trackInfo();
+  if (tab === 'track') { trackInfo(); renderTracks(); }
   if (tab === 'offline') { estimate(); storageInfo(); }
   if (tab === 'wpts') renderWpts();
 }
@@ -493,7 +577,7 @@ $('showDisclaimer').onclick = () => { closeSheet(); showDisclaimer(); };
 $('acceptDisclaimer').onclick = () => {
   $('disclaimer').hidden = true; store.set('ack', VERSION); unlockAudio(); startGps(); wake();
 };
-if (store.get('ack') !== VERSION) showDisclaimer(); else { startGps(); wake(); }
+if (!store.get('ack')) showDisclaimer(); else { startGps(); wake(); }
 
 renderWpts(); drawAnchor(); updatePanel();
 if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});

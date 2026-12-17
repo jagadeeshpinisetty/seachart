@@ -27,3 +27,7 @@ A free sailing chart for your phone, built for Australian waters. Open it in the
 ## Running it
 
 It is a static site with no build step. Serve the folder over HTTPS (GitHub Pages works). Location only works on HTTPS or localhost.
+
+## Tracks
+
+The track you're recording is kept on the phone through app restarts. "Save track" files it in the saved list (stored in the browser's IndexedDB) and starts a fresh one. A track left over from a trip more than 6 hours ago is filed automatically when you start recording again. Every saved track can be shown on the chart, renamed, deleted or exported as GPX.

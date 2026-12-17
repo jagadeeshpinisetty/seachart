@@ -76,13 +76,20 @@
     </section>
 
     <section data-pane="track" hidden>
+      <h3 class="sub">Current track</h3>
       <p id="trackinfo" class="muted"></p>
       <div class="row">
         <button id="trackToggle">Start recording</button>
-        <button id="trackExport">Export GPX</button>
-        <button id="trackClear" class="danger">Clear track</button>
+        <button id="trackSave">Save track</button>
       </div>
-      <p class="muted small">The track keeps recording while this page is open and the screen is on. Turn on “Keep screen awake” in Settings for long passages.</p>
+      <div class="row">
+        <button id="trackExport">Export GPX</button>
+        <button id="trackClear" class="danger">Discard</button>
+      </div>
+      <p class="muted small">The current track is kept on this phone even if you close the app. “Save track” files it in the list below and starts a fresh one. Keep the screen on while recording (Settings → Keep screen awake).</p>
+      <h3 class="sub">Saved tracks</h3>
+      <ul id="tracklist" class="list"></ul>
+      <p id="trackStore" class="muted small"></p>
     </section>
 
     <section data-pane="layers" hidden>
