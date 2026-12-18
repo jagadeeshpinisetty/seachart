@@ -1,7 +1,7 @@
 /* SeaChart: a free sailing chart for phones. Not for primary navigation. */
 (() => {
 'use strict';
-const VERSION = '1.3.0';
+const VERSION = '1.3.1';
 const $ = (id) => document.getElementById(id);
 const KN = 1.943844;            // m/s -> knots
 const NM = 1852;                // metres per nautical mile
@@ -14,7 +14,7 @@ const store = {
   set(k, v) { try { localStorage.setItem('sc.' + k, JSON.stringify(v)); } catch (e) { toast('Could not save: storage full?'); } },
 };
 const settings = Object.assign({ wake: false, mag: false, variation: 12.5, fmt: 'dm',
-  seamarks: true, depth: true, showTrack: true, depthOpacity: 0.45, night: false, maxz: 14 }, store.get('settings', {}));
+  seamarks: true, depth: true, showTrack: true, showNavLine: true, showCourseLine: true, depthOpacity: 0.45, night: false, maxz: 14 }, store.get('settings', {}));
 const saveSettings = () => store.set('settings', settings);
 
 let toastTimer;
@@ -114,7 +114,7 @@ function onFix(p) {
     if (follow) map.panTo(ll, { animate: true });
   }
   // Course line: where you'll be in 10 minutes at current SOG
-  if (fix.cog != null && fix.sog > 0.5) {
+  if (settings.showCourseLine && fix.cog != null && fix.sog > 0.5) {
     const ahead = destPoint(ll, fix.cog, fix.sog * NM / 6);
     if (!headLine) headLine = L.polyline([ll, ahead], { color: '#062a3e', weight: 2, dashArray: '2 6', interactive: false }).addTo(map);
     else headLine.setLatLngs([ll, ahead]);
@@ -232,7 +232,8 @@ function updatePanel() {
       const at = new Date(Date.now() + mins * 60000);
       $('etaunit').textContent = mins >= 600 ? '' : 'h:m · ' + at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     } else { $('eta').textContent = '--'; $('etaunit').textContent = ''; }
-    if (!navLine) navLine = L.polyline([f.ll, to], { color: '#ff3d9a', weight: 3, dashArray: '8 6', interactive: false }).addTo(map);
+    if (!settings.showNavLine) { if (navLine) { map.removeLayer(navLine); navLine = null; } }
+    else if (!navLine) navLine = L.polyline([f.ll, to], { color: '#ff3d9a', weight: 3, dashArray: '8 6', interactive: false }).addTo(map);
     else navLine.setLatLngs([f.ll, to]);
   } else {
     $('dtw').textContent = '--'; $('brg').textContent = '---'; $('eta').textContent = '--'; $('etaunit').textContent = '';
@@ -476,6 +477,13 @@ document.body.classList.toggle('night', settings.night);
 $('lySeamarks').onchange = (e) => { settings.seamarks = e.target.checked; e.target.checked ? seamarks.addTo(map) : map.removeLayer(seamarks); saveSettings(); };
 $('lyDepth').onchange = (e) => { settings.depth = e.target.checked; e.target.checked ? depth.addTo(map) : map.removeLayer(depth); saveSettings(); };
 $('depthOpacity').oninput = (e) => { settings.depthOpacity = +e.target.value; depth.setOpacity(settings.depthOpacity); saveSettings(); };
+$('lyNavLine').checked = settings.showNavLine; $('lyCourseLine').checked = settings.showCourseLine;
+$('lyNavLine').onchange = (e) => { settings.showNavLine = e.target.checked; saveSettings(); updatePanel(); };
+$('lyCourseLine').onchange = (e) => { settings.showCourseLine = e.target.checked; saveSettings(); if (!e.target.checked && headLine) { map.removeLayer(headLine); headLine = null; } };
+for (const c of document.querySelectorAll('#panel .wpt')) c.onclick = () => {
+  const w = wpts.find((x) => x.id === activeId); if (!w) return;
+  if (confirm('Stop navigating to ' + w.name + '?')) { activeId = null; famNavId = null; saveWpts(); renderWpts(); }
+};
 $('lyNight').onchange = (e) => { settings.night = e.target.checked; document.body.classList.toggle('night', settings.night); saveSettings(); };
 $('setWake').checked = settings.wake; $('setMag').checked = settings.mag; $('setVar').value = settings.variation; $('setFmt').value = settings.fmt;
 $('setWake').onchange = (e) => { settings.wake = e.target.checked; saveSettings(); if (settings.wake) wake(); else if (wakeLock) { wakeLock.release(); wakeLock = null; } };
@@ -632,7 +640,7 @@ function famIcon(cog, stale) {
       : `<path d="M0,-13 L8,10 L0,5 L-8,10 Z" fill="${col}" stroke="#fff" stroke-width="2" stroke-linejoin="round"/>`}</svg>` });
 }
 const ago = (t) => { const m = Math.round((Date.now() - t) / 60000); return m < 1 ? 'now' : m < 60 ? m + ' min ago' : m < 1440 ? Math.floor(m / 60) + ' h ' + (m % 60) + ' min ago' : 'over a day ago'; };
-let members = {}, famMarkers = new Map(), famSrc = null, famPoll = null, lastSent = null, famStatus = '';
+let famNavId = null, members = {}, famMarkers = new Map(), famSrc = null, famPoll = null, lastSent = null, famStatus = '';
 function famRender() {
   const now = Date.now();
   for (const [id, mk] of famMarkers) if (!members[id] || id === devId) { map.removeLayer(mk); famMarkers.delete(id); }
@@ -649,7 +657,7 @@ function famRender() {
     const el = mk.getTooltip().getElement(); if (el) el.classList.toggle('stale', stale);
     const rel = fix ? ` · ${(distM(fix.ll, [m.la, m.lo]) / NM).toFixed(1)} nm ${fmtBrg(bearing(fix.ll, [m.la, m.lo]))}${settings.mag ? '°M' : '°T'}` : '';
     rows.push({ t: m.t, html: `<li><div class="nm"><b>${esc(nm)}</b><span>${typeof m.s === 'number' ? m.s.toFixed(1) + ' kn · ' : ''}${ago(m.t)}${rel}</span></div>
-      <button data-fact="show" data-id="${esc(id)}">Show</button><button data-fact="wpt" data-id="${esc(id)}">Go to</button></li>` });
+      <button data-fact="show" data-id="${esc(id)}">Show</button><button data-fact="wpt" data-id="${esc(id)}">${famNavId === id && wpts.some((w) => w.id === activeId) ? 'Stop' : 'Navigate'}</button></li>` });
   }
   rows.sort((a, b) => b.t - a.t);
   $('famList').innerHTML = rows.length ? rows.map((r) => r.html).join('') : (famBase() ? '<li class="empty">No other boats in this family yet.</li>' : '');
@@ -661,8 +669,12 @@ document.addEventListener('click', (e) => {
   const m = members[b.dataset.id]; if (!m) return;
   if (b.dataset.fact === 'show') { follow = false; $('btnFollow').classList.remove('on'); map.setView([m.la, m.lo], Math.max(map.getZoom(), 13)); closeSheet(); }
   if (b.dataset.fact === 'wpt') {   // navigate to where they were last seen
+    if (famNavId === b.dataset.id && wpts.some((w) => w.id === activeId)) {
+      wpts = wpts.filter((w) => w.id !== activeId); activeId = null; famNavId = null; saveWpts(); renderWpts(); famRender(); toast('Stopped navigating'); return;
+    }
+    famNavId = b.dataset.id;
     const w = addWpt([m.la, m.lo], String(m.n || 'Boat').slice(0, 30) + ' ' + new Date(m.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
-    activeId = w.id; saveWpts(); renderWpts(); toast('Navigating to ' + w.name);
+    activeId = w.id; saveWpts(); renderWpts(); famRender(); toast('Navigating to ' + w.name + '. Tap the waypoint box at the bottom to stop.', 4000);
   }
 });
 function famConnect() {
