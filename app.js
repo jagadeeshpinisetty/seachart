@@ -1,7 +1,7 @@
 /* SeaChart: a free sailing chart for phones. Not for primary navigation. */
 (() => {
 'use strict';
-const VERSION = '1.3.1';
+const VERSION = '1.4.0';
 const $ = (id) => document.getElementById(id);
 const KN = 1.943844;            // m/s -> knots
 const NM = 1852;                // metres per nautical mile
@@ -23,6 +23,15 @@ function toast(msg, ms = 2600) {
   clearTimeout(toastTimer); toastTimer = setTimeout(() => (t.hidden = true), ms);
 }
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+/* ---------- Android app (Capacitor) ---------- */
+const NATIVE = !!(window.Capacitor && Capacitor.isNativePlatform && Capacitor.isNativePlatform());
+const WEB_URL = 'https://jagadeeshpinisetty.github.io/seachart/';
+const plugin = (n) => (NATIVE ? Capacitor.registerPlugin(n) : null);
+const BG = plugin('BackgroundGeolocation'), Notif = plugin('LocalNotifications'), FS = plugin('Filesystem'),
+  Shr = plugin('Share'), AppP = plugin('App'), Http = NATIVE && window.capacitorExports ? capacitorExports.CapacitorHttp : null;
+if (NATIVE) document.documentElement.classList.add('native');
+const b64toBlob = (b64, type) => fetch(`data:${type};base64,${b64}`).then((r) => r.blob());
 
 /* ---------- geo maths ---------- */
 const rad = (d) => d * Math.PI / 180, deg = (r) => r * 180 / Math.PI;
@@ -68,6 +77,21 @@ const depth = L.tileLayer.wms('https://wms.gebco.net/mapserv?', {
 const seamarks = L.tileLayer('https://tiles.openseamap.org/seamark/{z}/{x}/{y}.png', {
   maxNativeZoom: 18, maxZoom: 19, minZoom: 3, attribution: 'Seamarks © <a href="https://openseamap.org">OpenSeaMap</a>' });
 
+if (NATIVE && 'caches' in window) {
+  // The Android app has no service worker, so tiles saved for offline use are read from the cache here
+  for (const layer of [base, depth, seamarks]) {
+    layer.createTile = function (coords, done) {
+      const img = document.createElement('img'), url = this.getTileUrl(coords);
+      img.alt = ''; img.setAttribute('role', 'presentation');
+      img.onload = () => { if (img.src.startsWith('blob:')) URL.revokeObjectURL(img.src); done(null, img); };
+      img.onerror = (e) => done(e, img);
+      caches.open(TILE_CACHE).then((c) => c.match(url, { ignoreVary: true }))
+        .then((r) => (r ? r.blob() : null)).then((b) => { img.src = b ? URL.createObjectURL(b) : url; })
+        .catch(() => { img.src = url; });
+      return img;
+    };
+  }
+}
 base.addTo(map); depth.addTo(map); seamarks.addTo(map);
 if (!settings.depth) map.removeLayer(depth);
 if (!settings.seamarks) map.removeLayer(seamarks);
@@ -137,9 +161,37 @@ function destPoint(ll, brg, m) {
 function onGpsErr(e) {
   $('gpsdot').className = 'dot bad';
   $('statustxt').textContent = e.code === 1 ? 'Location blocked' : 'No GPS';
-  if (e.code === 1) toast('Location permission is off. Allow location for this site in your phone settings.', 6000);
+  if (e.code === 1) toast(NATIVE ? 'Location permission is off for SeaChart.' : 'Location permission is off. Allow location for this site in your phone settings.', 6000);
 }
+let bgId = null, bgMode = null;
+// In the app, GPS comes from a native watcher. While a track, family sharing or anchor watch is on,
+// it runs as a foreground service (with a notification) so it keeps going with the screen off.
+const needBackground = () => !!(recording || (fam.share && famBase()) || anchor);
+async function nativeGps() {
+  const mode = needBackground() ? 'bg' : 'fg';
+  if (bgId != null && bgMode === mode) return;
+  if (bgId != null) { const old = bgId; bgId = null; await BG.removeWatcher({ id: old }).catch(() => {}); }
+  bgMode = mode;
+  const opts = { requestPermissions: true, stale: false, distanceFilter: 0 };
+  if (mode === 'bg') {
+    opts.backgroundTitle = 'SeaChart is using GPS';
+    opts.backgroundMessage = [recording && 'recording track', fam.share && famBase() && 'sharing position', anchor && 'anchor watch'].filter(Boolean).join(', ') || 'running';
+    Notif.requestPermissions().catch(() => {});
+  }
+  bgId = await BG.addWatcher(opts, (loc, err) => {
+    if (err) {
+      if (err.code === 'NOT_AUTHORIZED') {
+        onGpsErr({ code: 1 });
+        if (confirm('SeaChart needs location permission. Open settings now?')) BG.openSettings();
+      }
+      return;
+    }
+    if (loc) onFix({ coords: { latitude: loc.latitude, longitude: loc.longitude, accuracy: loc.accuracy, speed: loc.speed, heading: loc.bearing }, timestamp: loc.time || Date.now() });
+  });
+}
+function gpsModeChanged() { if (NATIVE && bgId != null) nativeGps(); }
 function startGps() {
+  if (NATIVE) { if (bgId == null) { $('statustxt').textContent = 'Finding GPS…'; nativeGps(); } return; }
   if (!('geolocation' in navigator)) { $('statustxt').textContent = 'No GPS on this device'; return; }
   if (watchId != null) return;
   $('statustxt').textContent = 'Finding GPS…';
@@ -242,7 +294,14 @@ function updatePanel() {
 }
 
 /* ---------- GPX ---------- */
-function download(name, text, type = 'application/gpx+xml') {
+async function download(name, text, type = 'application/gpx+xml') {
+  if (NATIVE) {
+    try {
+      const r = await FS.writeFile({ path: name, data: text, directory: 'CACHE', encoding: 'utf8' });
+      await Shr.share({ title: name, files: [r.uri], dialogTitle: 'Save or send ' + name });
+    } catch (e) { if (!/cancel/i.test(String(e && e.message))) toast('Could not export: ' + (e && e.message || e)); }
+    return;
+  }
   const blob = new Blob([text], { type });
   const file = typeof File === 'function' ? new File([blob], name, { type }) : null;
   if (file && navigator.canShare && navigator.canShare({ files: [file] }) && /Android|iPhone|iPad/i.test(navigator.userAgent)) {
@@ -308,7 +367,7 @@ async function setRecording(on) {
   if (on && track.length > 1 && Date.now() - track[track.length - 1][2] > 6 * 3600e3) {
     if (await saveCurrentTrack(true)) toast('Previous trip saved to your track list');
   }
-  recording = on; store.set('recording', on); store.set('track', track);
+  recording = on; store.set('recording', on); store.set('track', track); gpsModeChanged();
   $('btnTrack').classList.toggle('on', on); trackInfo();
   if (on) { startGps(); toast('Recording track'); } else toast('Track paused');
 }
@@ -442,24 +501,32 @@ function alarm(on, txt) {
   if (on) {
     $('anchorAlarmTxt').textContent = txt;
     beepTimer = setInterval(() => { beep(); if (navigator.vibrate) navigator.vibrate([400, 200, 400]); }, 1200);
-  }
+    if (NATIVE) anchorNotify(txt);
+  } else if (NATIVE) Notif.cancel({ notifications: [{ id: 7001 }] }).catch(() => {});
+}
+let lastNotify = 0;
+function anchorNotify(txt) {
+  if (Date.now() - lastNotify < 30000) return;   // repeat every 30 s while dragging
+  lastNotify = Date.now();
+  Notif.schedule({ notifications: [{ id: 7001, title: 'ANCHOR DRAG', body: txt, channelId: 'anchor', ongoing: false, autoCancel: true }] }).catch(() => {});
 }
 function anchorCheck(f) {
   if (!anchor) return;
   const d = distM(anchor.ll, f.ll);
   $('anchorInfo').textContent = `Watching: ${anchor.r} m radius. Boat is ${Math.round(d)} m from anchor (GPS ±${Math.round(f.acc)} m).`;
   if (d > anchor.r) outCount++; else outCount = 0;
-  if (outCount >= 3) alarm(true, `${Math.round(d)} m from anchor (limit ${anchor.r} m)`);
+  if (outCount >= 3) { const t = `${Math.round(d)} m from anchor (limit ${anchor.r} m)`; alarm(true, t); if (NATIVE) anchorNotify(t); }
 }
 $('anchorR').oninput = () => { $('anchorRLbl').textContent = $('anchorR').value; if (anchor) { anchor.r = +$('anchorR').value; store.set('anchor', anchor); drawAnchor(); } };
 $('anchorSet').onclick = () => {
   if (!fix) return toast('Need a GPS fix first');
   unlockAudio(); beep();
-  anchor = { ll: fix.ll, r: +$('anchorR').value }; outCount = 0; store.set('anchor', anchor); drawAnchor();
+  anchor = { ll: fix.ll, r: +$('anchorR').value }; outCount = 0; store.set('anchor', anchor); drawAnchor(); gpsModeChanged();
+  if (NATIVE) return toast('Anchor watch on. It keeps working with the screen off.');
   if (!settings.wake) { settings.wake = true; $('setWake').checked = true; saveSettings(); wake(); }
   toast('Anchor watch on. Screen will stay awake.');
 };
-$('anchorOff').onclick = () => { anchor = null; store.set('anchor', null); alarm(false); drawAnchor(); };
+$('anchorOff').onclick = () => { anchor = null; store.set('anchor', null); alarm(false); drawAnchor(); gpsModeChanged(); };
 $('anchorAck').onclick = () => { alarm(false); outCount = -20; };   // ~20 fixes grace before re-alarming
 
 /* ---------- screen wake ---------- */
@@ -548,6 +615,12 @@ $('maxz').oninput = () => { settings.maxz = +$('maxz').value; saveSettings(); es
 map.on('moveend', () => { if (!$('sheet').hidden && !$('sheet').querySelector('[data-pane=offline]').hidden) estimate(); });
 
 async function fetchTile(url) {
+  if (Http) {
+    const r = await Http.request({ method: 'GET', url, responseType: 'blob', headers: { 'User-Agent': 'SeaChart/' + VERSION + ' (Android; github.com/jagadeeshpinisetty/seachart)' } });
+    if (r.status !== 200) return new Response(null, { status: r.status || 500 });
+    const ct = (r.headers && (r.headers['Content-Type'] || r.headers['content-type'])) || 'image/png';
+    return new Response(await b64toBlob(r.data, ct), { status: 200, headers: { 'Content-Type': ct } });
+  }
   try { const r = await fetch(url, { mode: 'cors', credentials: 'omit' }); if (r.ok) return r; } catch {}
   return fetch(url, { mode: 'no-cors', credentials: 'omit' });
 }
@@ -595,13 +668,14 @@ async function storageInfo() {
 
 /* ---------- share my position & family boats ---------- */
 const FAMILY_DB = 'https://seachart-74df9-default-rtdb.asia-southeast1.firebasedatabase.app';   // Firebase Realtime Database address, e.g. https://xyz-default-rtdb.asia-southeast1.firebasedatabase.app
-const appUrl = location.origin + location.pathname;
+const appUrl = NATIVE ? WEB_URL : location.origin + location.pathname;
 const fam = Object.assign({ name: '', code: '', share: false, db: '' }, store.get('family', {}));
 const devId = store.get('dev') || (() => { const d = 'd' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8); store.set('dev', d); return d; })();
 const saveFam = () => store.set('family', fam);
 const famDb = () => (fam.db || FAMILY_DB).replace(/\/+$/, '');
 const famBase = () => famDb() && /^[A-Z0-9-]{10,40}$/.test(fam.code) ? `${famDb()}/groups/${fam.code}/m` : '';
 async function shareText(title, text, url) {
+  if (NATIVE) { try { await Shr.share({ title, text: text + '\n' + url, dialogTitle: title }); } catch {} return; }
   if (navigator.share) { try { await navigator.share({ title, text, url }); return; } catch (e) { if (e && e.name === 'AbortError') return; } }
   try { await navigator.clipboard.writeText(text + '\n' + url); toast('Copied. Paste it into a message.'); }
   catch { prompt('Copy this and send it:', text + ' ' + url); }
@@ -710,7 +784,9 @@ function famSend(f) {
   const body = { n: fam.name || 'Boat', la: +f.ll[0].toFixed(5), lo: +f.ll[1].toFixed(5), t: { '.sv': 'timestamp' } };
   if (f.sog != null) body.s = +f.sog.toFixed(1);
   if (f.cog != null) body.c = Math.round(f.cog);
-  fetch(`${base}/${devId}.json`, { method: 'PUT', body: JSON.stringify(body) }).catch(() => { lastSent = null; });
+  const url = `${base}/${devId}.json`;
+  (Http ? Http.request({ method: 'PUT', url, headers: { 'Content-Type': 'application/json' }, data: body })
+    : fetch(url, { method: 'PUT', body: JSON.stringify(body) })).catch(() => { lastSent = null; });
 }
 function famFields() {
   $('famName').value = fam.name; $('famCode').value = fam.code; $('famShare').checked = fam.share; $('famDb').value = fam.db;
@@ -722,7 +798,7 @@ $('famCode').onchange = (e) => { fam.code = e.target.value.trim().toUpperCase().
 $('famDb').onchange = (e) => { fam.db = e.target.value.trim(); saveFam(); famConnect(); };
 $('famShare').onchange = (e) => {
   if (e.target.checked && !famBase()) { e.target.checked = false; return toast('Set a family code first'); }
-  fam.share = e.target.checked; saveFam(); lastSent = null;
+  fam.share = e.target.checked; saveFam(); lastSent = null; gpsModeChanged();
   if (fam.share) { if (!fam.name) toast('Tip: add your name so family know which boat is you', 4000); if (fix) famSend(fix); else startGps(); }
   else if (famBase()) fetch(`${famBase()}/${devId}.json`, { method: 'DELETE' }).catch(() => {});
 };
@@ -761,5 +837,19 @@ $('acceptDisclaimer').onclick = () => {
 if (!store.get('ack')) showDisclaimer(); else { startGps(); wake(); }
 
 renderWpts(); drawAnchor(); updatePanel();
-if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
+if (!NATIVE && 'serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
+if (NATIVE) {
+  Notif.createChannel({ id: 'anchor', name: 'Anchor alarm', importance: 5, vibration: true, visibility: 1 }).catch(() => {});
+  AppP.addListener('backButton', () => {
+    if (!$('disclaimer').hidden) return;
+    if (!$('sheet').hidden) closeSheet(); else if (addMode) setAddMode(false); else AppP.minimizeApp();
+  });
+  // Leaving the app: keep GPS only if something needs it in the background
+  AppP.addListener('appStateChange', ({ isActive }) => {
+    store.set('track', track);
+    if (isActive) { startGps(); famConnect(); }
+    else if (!needBackground() && bgId != null) { const id = bgId; bgId = null; BG.removeWatcher({ id }).catch(() => {}); }
+  });
+  $('ver').textContent = VERSION + ' (Android app)';
+}
 })();

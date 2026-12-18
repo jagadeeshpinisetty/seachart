@@ -1,5 +1,5 @@
 /* SeaChart service worker: app works offline, chart tiles are kept once seen. */
-const SHELL = 'seachart-shell-v1.3.1';
+const SHELL = 'seachart-shell-v1.4.0';
 const TILES = 'seachart-tiles-v1';
 const FILES = ['./', 'index.html', 'app.css', 'app.js', 'vendor/leaflet.js', 'vendor/leaflet.css',
   'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
