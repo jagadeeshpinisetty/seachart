@@ -79,6 +79,7 @@
     <section data-pane="track" hidden>
       <h3 class="sub">Current track</h3>
       <p id="trackinfo" class="muted"></p>
+      <label class="check"><input type="checkbox" id="trackShow" checked> Show current track on the map</label>
       <div class="row">
         <button id="trackToggle">Start recording</button>
         <button id="trackSave">Save track</button>
@@ -89,7 +90,9 @@
       </div>
       <p class="muted small">The current track is kept on this phone even if you close the app. “Save track” files it in the list below and starts a fresh one. Keep the screen on while recording (Settings → Keep screen awake).</p>
       <h3 class="sub">Saved tracks</h3>
+      <p class="muted small">Saved tracks stay hidden until you tap Show. Tap Hide to take one off the map.</p>
       <ul id="tracklist" class="list"></ul>
+      <div class="row"><button id="trackHideAll">Hide all tracks from the map</button></div>
       <p id="trackStore" class="muted small"></p>
     </section>
 

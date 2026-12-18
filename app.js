@@ -1,7 +1,7 @@
 /* SeaChart: a free sailing chart for phones. Not for primary navigation. */
 (() => {
 'use strict';
-const VERSION = '1.2.1';
+const VERSION = '1.3.0';
 const $ = (id) => document.getElementById(id);
 const KN = 1.943844;            // m/s -> knots
 const NM = 1852;                // metres per nautical mile
@@ -14,7 +14,7 @@ const store = {
   set(k, v) { try { localStorage.setItem('sc.' + k, JSON.stringify(v)); } catch (e) { toast('Could not save: storage full?'); } },
 };
 const settings = Object.assign({ wake: false, mag: false, variation: 12.5, fmt: 'dm',
-  seamarks: true, depth: true, depthOpacity: 0.45, night: false, maxz: 14 }, store.get('settings', {}));
+  seamarks: true, depth: true, showTrack: true, depthOpacity: 0.45, night: false, maxz: 14 }, store.get('settings', {}));
 const saveSettings = () => store.set('settings', settings);
 
 let toastTimer;
@@ -275,7 +275,12 @@ $('importGpx').onchange = async (e) => {
 /* ---------- track ---------- */
 let track = store.get('track', []);           // [lat, lon, time]
 let recording = store.get('recording', false);
-const trackLine = L.polyline(track.map((p) => [p[0], p[1]]), { color: '#d7191c', weight: 3, opacity: 0.85, interactive: false }).addTo(map);
+const trackLine = L.polyline(track.map((p) => [p[0], p[1]]), { color: '#d7191c', weight: 3, opacity: 0.85, interactive: false });
+function setTrackVisible(on) {
+  settings.showTrack = on; saveSettings();
+  if (on) trackLine.addTo(map); else map.removeLayer(trackLine);
+  $('trackShow').checked = on;
+}
 function trackAdd(f) {
   if (!recording || f.acc > 50) return;
   const last = track[track.length - 1];
@@ -356,6 +361,13 @@ async function saveCurrentTrack(quiet) {
   return true;
 }
 $('trackSave').onclick = () => saveCurrentTrack(false);
+$('trackShow').onchange = (e) => setTrackVisible(e.target.checked);
+$('trackHideAll').onclick = () => {
+  setTrackVisible(false);
+  for (const l of shownTracks.values()) map.removeLayer(l);
+  shownTracks.clear(); renderTracks(); toast('All tracks hidden from the map');
+};
+setTrackVisible(settings.showTrack !== false);
 const fmtDur = (ms) => { const m = Math.round(ms / 60000); return m < 60 ? m + ' min' : Math.floor(m / 60) + ' h ' + (m % 60) + ' min'; };
 async function renderTracks() {
   let list = [];
