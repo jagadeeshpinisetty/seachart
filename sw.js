@@ -1,5 +1,5 @@
 /* SeaChart service worker: app works offline, chart tiles are kept once seen. */
-const SHELL = 'seachart-shell-v1.4.1';
+const SHELL = 'seachart-shell-v1.4.2';
 const TILES = 'seachart-tiles-v1';
 const FILES = ['./', 'index.html', 'app.css', 'app.js', 'vendor/leaflet.js', 'vendor/leaflet.css',
   'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
@@ -23,11 +23,17 @@ async function tile(req) {
   if (res.ok || res.type === 'opaque') cache.put(req.url, res.clone()).catch(() => {});
   return res;
 }
+// App files: network first (so a new version shows up on the next open), cache when offline or slow.
 async function shell(req) {
   const cache = await caches.open(SHELL);
-  const hit = await cache.match(req, { ignoreSearch: true });
-  const net = fetch(req).then((r) => { if (r.ok) cache.put(req, r.clone()); return r; }).catch(() => null);
-  return hit || (await net) || (await cache.match('index.html')) || Response.error();
+  const net = fetch(req, { cache: 'no-cache' }).then((r) => { if (r.ok) cache.put(req, r.clone()); return r; });
+  const timeout = new Promise((res) => setTimeout(res, 4000));
+  try {
+    const r = await Promise.race([net, timeout]);
+    if (r) return r;
+  } catch {}
+  const hit = await cache.match(req, { ignoreSearch: true }) || await cache.match('index.html');
+  return hit || net.catch(() => Response.error());
 }
 self.addEventListener('fetch', (e) => {
   const u = new URL(e.request.url);
