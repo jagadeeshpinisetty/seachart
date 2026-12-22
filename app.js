@@ -1,7 +1,7 @@
 /* SeaChart: a free sailing chart for phones. Not for primary navigation. */
 (() => {
 'use strict';
-const VERSION = '1.4.0';
+const VERSION = '1.4.1';
 const $ = (id) => document.getElementById(id);
 const KN = 1.943844;            // m/s -> knots
 const NM = 1852;                // metres per nautical mile
@@ -713,10 +713,11 @@ function famIcon(cog, stale) {
       ? `<circle r="7" fill="${col}" stroke="#fff" stroke-width="2.5"/>`
       : `<path d="M0,-13 L8,10 L0,5 L-8,10 Z" fill="${col}" stroke="#fff" stroke-width="2" stroke-linejoin="round"/>`}</svg>` });
 }
-const ago = (t) => { const m = Math.round((Date.now() - t) / 60000); return m < 1 ? 'now' : m < 60 ? m + ' min ago' : m < 1440 ? Math.floor(m / 60) + ' h ' + (m % 60) + ' min ago' : 'over a day ago'; };
+const srvNow = () => Date.now() + (typeof clockSkew === 'number' ? clockSkew : 0);
+const ago = (t) => { const m = Math.round(Math.max(0, srvNow() - t) / 60000); return m < 1 ? 'now' : m < 60 ? m + ' min ago' : m < 1440 ? Math.floor(m / 60) + ' h ' + (m % 60) + ' min ago' : 'over a day ago'; };
 let famNavId = null, members = {}, famMarkers = new Map(), famSrc = null, famPoll = null, lastSent = null, famStatus = '';
 function famRender() {
-  const now = Date.now();
+  const now = srvNow();
   for (const [id, mk] of famMarkers) if (!members[id] || id === devId) { map.removeLayer(mk); famMarkers.delete(id); }
   const rows = [];
   for (const [id, m] of Object.entries(members)) {
@@ -735,8 +736,11 @@ function famRender() {
   }
   rows.sort((a, b) => b.t - a.t);
   $('famList').innerHTML = rows.length ? rows.map((r) => r.html).join('') : (famBase() ? '<li class="empty">No other boats in this family yet.</li>' : '');
+  const others = rows.length;
   $('famState').textContent = !famDb() ? 'Family boats need a database address (see Server below).'
-    : !famBase() ? 'Make a family code, or paste the one your family sent you.' : famStatus;
+    : !famBase() ? 'Make a family code, or paste the one your family sent you. Everyone must use the same code.'
+    : [famStatus || `Code ${fam.code}: ${others} other boat${others === 1 ? '' : 's'}. Updated ${famLastData ? new Date(famLastData).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '…'}.`,
+       fam.share ? (famSendInfo || 'Waiting for GPS to send your position…') : 'You are not sharing your position.'].join(' ');
 }
 document.addEventListener('click', (e) => {
   const b = e.target.closest('button[data-fact]'); if (!b) return;
@@ -751,60 +755,108 @@ document.addEventListener('click', (e) => {
     activeId = w.id; saveWpts(); renderWpts(); famRender(); toast('Navigating to ' + w.name + '. Tap the waypoint box at the bottom to stop.', 4000);
   }
 });
-function famConnect() {
-  if (famSrc) { famSrc.close(); famSrc = null; }
-  clearInterval(famPoll); famPoll = null; members = {}; famRender();
-  const base = famBase(); if (!base) return;
-  famStatus = 'Connecting…'; famRender();
-  const load = () => fetch(base + '.json').then((r) => r.ok ? r.json() : Promise.reject(r.status))
-    .then((d) => { members = d || {}; famStatus = 'Connected.'; famRender(); })
-    .catch(() => { famStatus = navigator.onLine === false ? 'No signal. Will reconnect.' : 'Cannot reach the family server.'; famRender(); });
-  if ('EventSource' in window) {
-    famSrc = new EventSource(base + '.json');
-    const apply = (ev, merge) => {
-      try {
-        const { path, data } = JSON.parse(ev.data);
-        if (path === '/') members = merge ? Object.assign(members, data) : (data || {});
-        else { const id = path.split('/')[1]; if (data == null) delete members[id]; else members[id] = merge ? Object.assign(members[id] || {}, data) : data; }
-        famStatus = 'Connected.'; famRender();
-      } catch {}
-    };
-    famSrc.addEventListener('put', (e) => apply(e, false));
-    famSrc.addEventListener('patch', (e) => apply(e, true));
-    famSrc.onerror = () => { famStatus = 'Reconnecting…'; famRender(); };
-  }
-  load();
-  famPoll = setInterval(() => { if (!famSrc || famSrc.readyState !== 1) load(); else famRender(); }, 30000);
+// Receiving: a live stream (EventSource) for instant updates, plus a plain read every 20 s so the
+// list keeps refreshing even when the stream stalls silently (common on phones switching networks).
+let famLastData = 0, famLastEvt = 0, famLoading = false;
+function famGet(url) {
+  if (Http) return Http.request({ method: 'GET', url, responseType: 'json' }).then((r) => {
+    if (r.status !== 200) throw r.status; return typeof r.data === 'string' ? JSON.parse(r.data || 'null') : r.data; });
+  return fetch(url, { cache: 'no-store' }).then((r) => (r.ok ? r.json() : Promise.reject(r.status)));
 }
-function famSend(f) {
-  const base = famBase(); if (!base || !fam.share || f.acc > 200) return;
+function famLoad() {
+  const base = famBase(); if (!base || famLoading) return;
+  famLoading = true;
+  famGet(base + '.json')
+    .then((d) => { members = d || {}; famLastData = Date.now(); famStatus = ''; famRender(); })
+    .catch((e) => { famStatus = navigator.onLine === false ? 'No signal. Will keep trying.' : e === 401 || e === 403 ? 'The family server refused access (check the database rules).' : 'Cannot reach the family server. Will keep trying.'; famRender(); })
+    .finally(() => { famLoading = false; });
+}
+function famStream() {
+  if (famSrc) { famSrc.close(); famSrc = null; }
+  const base = famBase(); if (!base || !('EventSource' in window)) return;
+  famSrc = new EventSource(base + '.json'); famLastEvt = Date.now();
+  const apply = (ev, merge) => {
+    famLastEvt = Date.now();
+    try {
+      const { path, data } = JSON.parse(ev.data);
+      if (path === '/') members = merge ? Object.assign(members, data) : (data || {});
+      else { const id = path.split('/')[1]; if (data == null) delete members[id]; else members[id] = merge ? Object.assign(members[id] || {}, data) : data; }
+      famLastData = Date.now(); famStatus = ''; famRender();
+    } catch {}
+  };
+  famSrc.addEventListener('open', () => { famLastEvt = Date.now(); });
+  famSrc.addEventListener('keep-alive', () => { famLastEvt = Date.now(); });
+  famSrc.addEventListener('put', (e) => apply(e, false));
+  famSrc.addEventListener('patch', (e) => apply(e, true));
+  famSrc.addEventListener('cancel', () => { famSrc.close(); famSrc = null; });
+}
+function famConnect() {
+  clearInterval(famPoll); famPoll = null; members = {}; famLastData = 0; famStatus = ''; famRender();
+  if (!famBase()) { if (famSrc) { famSrc.close(); famSrc = null; } return; }
+  famStatus = 'Connecting…'; famRender();
+  famStream(); famLoad();
+  famPoll = setInterval(() => {
+    if (document.hidden && !NATIVE) return;
+    famLoad();
+    // Firebase sends a keep-alive every 30 s: silence for longer means the stream is dead
+    if (!famSrc || famSrc.readyState === 2 || Date.now() - famLastEvt > 75000) famStream();
+    famHeartbeat();
+  }, 20000);
+}
+
+// Sending: on every new fix (at most every 20 s), and as a heartbeat every 20 s even when the phone
+// is still (phones send few or no new fixes when not moving, which made boats look frozen).
+let famSendInfo = '', clockSkew = 0;
+function famSend(f, force) {
+  const base = famBase(); if (!base || !fam.share || !f || f.acc > 1000) return;
   const now = Date.now();
-  if (lastSent && now - lastSent.t < 20000 && (now - lastSent.t < 5000 || distM(lastSent.ll, f.ll) < 100)) return;
+  if (!force && lastSent && now - lastSent.t < 20000 && (now - lastSent.t < 5000 || distM(lastSent.ll, f.ll) < 100)) return;
   lastSent = { t: now, ll: f.ll };
-  const body = { n: fam.name || 'Boat', la: +f.ll[0].toFixed(5), lo: +f.ll[1].toFixed(5), t: { '.sv': 'timestamp' } };
+  const body = { n: fam.name || 'Boat', la: +f.ll[0].toFixed(5), lo: +f.ll[1].toFixed(5), a: Math.round(f.acc), t: { '.sv': 'timestamp' } };
   if (f.sog != null) body.s = +f.sog.toFixed(1);
   if (f.cog != null) body.c = Math.round(f.cog);
   const url = `${base}/${devId}.json`;
-  (Http ? Http.request({ method: 'PUT', url, headers: { 'Content-Type': 'application/json' }, data: body })
-    : fetch(url, { method: 'PUT', body: JSON.stringify(body) })).catch(() => { lastSent = null; });
+  const req = Http
+    ? Http.request({ method: 'PUT', url, headers: { 'Content-Type': 'application/json' }, data: body, responseType: 'json' })
+      .then((r) => ({ ok: r.status === 200, status: r.status, data: typeof r.data === 'string' ? JSON.parse(r.data || 'null') : r.data }))
+    : fetch(url, { method: 'PUT', body: JSON.stringify(body) }).then(async (r) => ({ ok: r.ok, status: r.status, data: r.ok ? await r.json() : null }));
+  req.then((r) => {
+    if (!r.ok) throw r.status;
+    if (r.data && typeof r.data.t === 'number') clockSkew = r.data.t - Date.now();   // server time vs this phone's clock
+    famSendInfo = 'Your position was sent at ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) + '.';
+    famRender();
+  }).catch((e) => {
+    lastSent = null;
+    famSendInfo = e === 401 || e === 403 ? 'Could not send your position: the family server refused it (check the database rules).' : 'Could not send your position (no signal?). Will retry.';
+    famRender();
+  });
+}
+function famHeartbeat() {
+  if (!fam.share || !famBase()) return;
+  // Browsers report no new fix while the phone is still: ask for one so the position stays fresh
+  if (!NATIVE && 'geolocation' in navigator && (!fix || Date.now() - fix.t > 60000))
+    navigator.geolocation.getCurrentPosition(onFix, () => {}, { enableHighAccuracy: true, maximumAge: 30000, timeout: 20000 });
+  if (!fix) return;
+  if (Date.now() - fix.t > 10 * 60000) return;            // don't keep re-sending a very old fix
+  if (!lastSent || Date.now() - lastSent.t >= 15000) famSend(fix, true);
 }
 function famFields() {
   $('famName').value = fam.name; $('famCode').value = fam.code; $('famShare').checked = fam.share; $('famDb').value = fam.db;
 }
 const newCode = () => { const a = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789', r = crypto.getRandomValues(new Uint8Array(12));
   return 'SEA-' + [...r].map((v, i) => a[v % a.length] + (i % 4 === 3 && i < 11 ? '-' : '')).join(''); };
-$('famName').onchange = (e) => { fam.name = e.target.value.trim().slice(0, 20); saveFam(); lastSent = null; };
-$('famCode').onchange = (e) => { fam.code = e.target.value.trim().toUpperCase().replace(/\s+/g, ''); saveFam(); famConnect(); };
+$('famName').onchange = (e) => { fam.name = e.target.value.trim().slice(0, 20); saveFam(); lastSent = null; famSend(fix, true); };
+$('famCode').onchange = (e) => { fam.code = e.target.value.trim().toUpperCase().replace(/\s+/g, ''); saveFam(); lastSent = null; famSendInfo = ''; famConnect(); famSend(fix, true); gpsModeChanged(); };
 $('famDb').onchange = (e) => { fam.db = e.target.value.trim(); saveFam(); famConnect(); };
 $('famShare').onchange = (e) => {
   if (e.target.checked && !famBase()) { e.target.checked = false; return toast('Set a family code first'); }
   fam.share = e.target.checked; saveFam(); lastSent = null; gpsModeChanged();
-  if (fam.share) { if (!fam.name) toast('Tip: add your name so family know which boat is you', 4000); if (fix) famSend(fix); else startGps(); }
+  if (fam.share) { if (!fam.name) toast('Tip: add your name so family know which boat is you', 4000); if (fix) famSend(fix, true); else startGps(); }
   else if (famBase()) fetch(`${famBase()}/${devId}.json`, { method: 'DELETE' }).catch(() => {});
 };
 $('famNew').onclick = () => {
   if (fam.code && !confirm('Make a new family code? Family on the old code won\'t see you any more.')) return;
-  fam.code = newCode(); saveFam(); famFields(); famConnect(); toast('New code made. Tap “Invite family” to send it.');
+  fam.code = newCode(); saveFam(); famFields(); lastSent = null; famConnect(); famSend(fix, true); toast('New code made. Everyone needs this new code: tap “Invite family” to send it.', 5000);
 };
 $('famInvite').onclick = () => {
   if (!famBase()) return toast('Make a family code first');
@@ -812,6 +864,7 @@ $('famInvite').onclick = () => {
 };
 setInterval(() => { if (Object.keys(members).length) famRender(); }, 30000);   // refresh "last seen" labels
 window.addEventListener('online', famConnect);
+document.addEventListener('visibilitychange', () => { if (!document.hidden && famBase()) { famLoad(); famStream(); famHeartbeat(); } });
 
 // Links: ?join=CODE (family invite) and ?mark=lat,lon&n=name&t=time (shared position)
 {
